@@ -29,6 +29,7 @@ class BotStats:
             "instagram": 0,
             "tiktok": 0,
             "facebook": 0,
+            "twitter": 0,
             "youtube_video": 0,
             "youtube_audio": 0,
         }

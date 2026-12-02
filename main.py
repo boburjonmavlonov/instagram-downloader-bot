@@ -111,6 +111,7 @@ async def _stats_html_handler(request: web.Request) -> web.Response:
     <div class="card"><div class="lbl">Instagram</div><div class="val">{p['instagram']}</div></div>
     <div class="card"><div class="lbl">TikTok</div><div class="val">{p['tiktok']}</div></div>
     <div class="card"><div class="lbl">Facebook</div><div class="val">{p['facebook']}</div></div>
+    <div class="card"><div class="lbl">Twitter / X</div><div class="val">{p.get('twitter', 0)}</div></div>
     <div class="card"><div class="lbl">YouTube Video</div><div class="val">{p['youtube_video']}</div></div>
     <div class="card"><div class="lbl">YouTube Audio</div><div class="val">{p['youtube_audio']}</div></div>
   </div>

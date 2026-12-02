@@ -38,6 +38,11 @@ FACEBOOK_URL_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+TWITTER_URL_REGEX = re.compile(
+    r'(https?://(?:(?:www|mobile|m)\.)?(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com)/[^\s/?#]+/status/\d+)',
+    re.IGNORECASE,
+)
+
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.heic'}
 AUDIO_EXTENSIONS = {'.mp3', '.m4a', '.ogg', '.opus', '.wav'}
@@ -110,6 +115,10 @@ def extract_media_url(text: str) -> Optional[Tuple[str, str]]:
     fb_match = FACEBOOK_URL_REGEX.search(text)
     if fb_match:
         return "facebook", fb_match.group(1).rstrip('/')
+
+    tw_match = TWITTER_URL_REGEX.search(text)
+    if tw_match:
+        return "twitter", tw_match.group(1).split('?')[0].rstrip('/')
 
     return None
 
@@ -820,4 +829,123 @@ def download_facebook_media(url: str) -> DownloadResult:
         raise ValueError("Yuklangan Facebook video hajmi 50 MB dan oshib ketdi.")
 
     logger.info(f"Facebook ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
+    return DownloadResult(folder_path=target_dir, files=valid_files)
+
+
+def _extract_twitter_path(url: str) -> Optional[str]:
+    m = re.search(r'/([^/?#]+/status/\d+)', url)
+    return m.group(1) if m else None
+
+
+def get_twitter_direct_items(url: str) -> List[Dict[str, Any]]:
+    """
+    Twitter / X uchun tezkor API (fxtwitter / vxtwitter) orqali to'g'ridan-to'g'ri
+    video va rasm havolalarini oladi.
+    """
+    t0 = time.monotonic()
+    tw_path = _extract_twitter_path(url)
+    if not tw_path:
+        return []
+
+    items: List[Dict[str, Any]] = []
+
+    # 1-urinish: api.fxtwitter.com
+    try:
+        req = urllib.request.Request(
+            f"https://api.fxtwitter.com/{tw_path}",
+            headers={"User-Agent": "TwitterBot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        media_all = ((data.get("tweet") or {}).get("media") or {}).get("all") or []
+        for m in media_all:
+            m_type = m.get("type")
+            m_url = m.get("url")
+            if not m_url:
+                continue
+            if m_type in ("video", "gif"):
+                items.append({
+                    "kind": "video",
+                    "url": m_url,
+                    "width": int(m["width"]) if m.get("width") else None,
+                    "height": int(m["height"]) if m.get("height") else None,
+                })
+            elif m_type == "photo":
+                items.append({
+                    "kind": "image",
+                    "url": m_url,
+                    "width": int(m["width"]) if m.get("width") else None,
+                    "height": int(m["height"]) if m.get("height") else None,
+                })
+        if items:
+            logger.info(f"fxtwitter ({len(items)} ta) {time.monotonic() - t0:.2f}s da olindi")
+            return items
+    except Exception as e:
+        logger.warning(f"fxtwitter xatosi ({tw_path}): {e}")
+
+    # 2-urinish: api.vxtwitter.com
+    try:
+        req = urllib.request.Request(
+            f"https://api.vxtwitter.com/{tw_path}",
+            headers={"User-Agent": "TwitterBot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for m in (data.get("media_extended") or []):
+            m_type = m.get("type")
+            m_url = m.get("url")
+            if not m_url:
+                continue
+            sz = m.get("size") or {}
+            if m_type in ("video", "gif"):
+                items.append({
+                    "kind": "video",
+                    "url": m_url,
+                    "width": int(sz["width"]) if sz.get("width") else None,
+                    "height": int(sz["height"]) if sz.get("height") else None,
+                })
+            elif m_type == "image":
+                items.append({
+                    "kind": "image",
+                    "url": m_url,
+                    "width": int(sz["width"]) if sz.get("width") else None,
+                    "height": int(sz["height"]) if sz.get("height") else None,
+                })
+        if items:
+            logger.info(f"vxtwitter ({len(items)} ta) {time.monotonic() - t0:.2f}s da olindi")
+            return items
+    except Exception as e:
+        logger.warning(f"vxtwitter xatosi ({tw_path}): {e}")
+
+    return items
+
+
+def download_twitter_media_fallback(url: str) -> DownloadResult:
+    """Twitter / X uchun yt-dlp zaxira usuli."""
+    t0 = time.monotonic()
+    tw_path = _extract_twitter_path(url)
+    canonical = f"https://x.com/{tw_path}" if tw_path else url
+    session_id = f"tw_{uuid.uuid4().hex[:10]}"
+    target_dir = DOWNLOAD_DIR / session_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    files: List[Path] = []
+    last_err: Optional[Exception] = None
+    try:
+        files = download_with_yt_dlp(canonical, target_dir, platform="twitter")
+    except Exception as e:
+        last_err = e
+        logger.error(f"Twitter yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
+
+    if not files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        msg = str(last_err).replace("ERROR: ", "").strip()[:180] if last_err else "Twitter/X postida media topilmadi."
+        raise RuntimeError(msg)
+
+    valid_files = [f for f in files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
+    if not valid_files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise ValueError("Yuklangan Twitter/X media hajmi 50 MB dan oshib ketdi.")
+
+    logger.info(f"Twitter yt-dlp ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
     return DownloadResult(folder_path=target_dir, files=valid_files)

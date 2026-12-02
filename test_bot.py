@@ -90,6 +90,20 @@ class TestMediaDownloaderBot(unittest.TestCase):
             ("facebook", "https://fb.watch/abcdef123"),
         )
 
+    def test_extract_twitter_variants(self):
+        self.assertEqual(
+            extract_media_url("Qara: https://x.com/SpaceX/status/1845442658397049011?s=20"),
+            ("twitter", "https://x.com/SpaceX/status/1845442658397049011"),
+        )
+        self.assertEqual(
+            extract_media_url("https://twitter.com/user_1/status/1234567890"),
+            ("twitter", "https://twitter.com/user_1/status/1234567890"),
+        )
+        self.assertEqual(
+            extract_media_url("https://mobile.x.com/i/status/999888777"),
+            ("twitter", "https://mobile.x.com/i/status/999888777"),
+        )
+
     def test_select_youtube_format_respects_50mb_limit(self):
         fake_info = {
             "formats": [

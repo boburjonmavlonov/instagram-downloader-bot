@@ -29,10 +29,12 @@ from downloader import (
     download_from_direct_items,
     download_instagram_media_fallback,
     download_tiktok_media,
+    download_twitter_media_fallback,
     download_youtube_audio,
     download_youtube_video,
     extract_media_url,
     get_direct_media_items,
+    get_twitter_direct_items,
     is_video_file,
 )
 from transcriber import (
@@ -53,6 +55,7 @@ PLATFORM_NAMES = {
     "tiktok": "TikTok",
     "youtube": "YouTube",
     "facebook": "Facebook",
+    "twitter": "Twitter / X",
 }
 
 # So'nggi yuborilgan videolar va YouTube tanlov xabarlari manbasini saqlash
@@ -128,8 +131,8 @@ async def cmd_start(message: Message):
     if message.chat.type == ChatType.PRIVATE:
         text = (
             "👋 <b>Assalomu alaykum!</b>\n\n"
-            "Men <b>Instagram</b>, <b>TikTok</b>, <b>Facebook</b> va <b>YouTube</b>'dan video/audio yuklab beruvchi botman.\n\n"
-            "🔹 <b>Instagram / TikTok / Facebook</b> link tashlansa — darhol video/rasm yuboraman.\n"
+            "Men <b>Instagram</b>, <b>TikTok</b>, <b>Facebook</b>, <b>Twitter/X</b> va <b>YouTube</b>'dan video/audio yuklab beruvchi botman.\n\n"
+            "🔹 <b>Instagram / TikTok / Facebook / Twitter</b> link tashlansa — darhol video/rasm yuboraman.\n"
             "🔹 <b>YouTube</b> link tashlansa — Video (MP4), Audio (MP3) yoki Skript tanlash imkonini beraman.\n"
             "🔹 Shuningdek, istalgan videoga <code>/script</code> deb reply qilsangiz, undagi nutq matnini chiqarib beraman!\n\n"
             "⚠️ <b>Guruhda ishlashi uchun:</b>\n"
@@ -138,7 +141,7 @@ async def cmd_start(message: Message):
     else:
         text = (
             "🤖 <b>Media Downloader Bot guruhda faol!</b>\n\n"
-            "Guruhga Instagram, TikTok, Facebook yoki YouTube havolasi tashlansa, reply qilib yuklab beraman."
+            "Guruhga Instagram, TikTok, Facebook, Twitter/X yoki YouTube havolasi tashlansa, reply qilib yuklab beraman."
         )
     await message.reply(text, parse_mode="HTML")
 
@@ -151,6 +154,7 @@ async def cmd_help(message: Message):
         "• Instagram (Reels, Post, Karusel)\n"
         "• TikTok (watermarksiz video va rasm karusellar)\n"
         "• Facebook (Video, Reels, fb.watch)\n"
+        "• Twitter / X (video, GIF va rasmlar)\n"
         "• YouTube va YouTube Shorts (Video MP4, Audio MP3 yoki Skript)\n\n"
         "2. <b>Video skripti (matni):</b>\n"
         "Har bir yuborilgan video ostida <b>📝 Skript (Matn)</b> tugmasi bo'ladi. "
@@ -184,6 +188,7 @@ async def cmd_stats(message: Message):
         f"• Instagram: {p['instagram']}\n"
         f"• TikTok: {p['tiktok']}\n"
         f"• Facebook: {p['facebook']}\n"
+        f"• Twitter / X: {p.get('twitter', 0)}\n"
         f"• YouTube Video: {p['youtube_video']}\n"
         f"• YouTube Audio: {p['youtube_audio']}\n\n"
         f"<b>Oxirgi amallar:</b>\n{recent_block}"
@@ -319,6 +324,12 @@ async def _obtain_video_file_for_transcript(
             res = await asyncio.to_thread(download_tiktok_media, url)
         elif platform == "facebook":
             res = await asyncio.to_thread(download_facebook_media, url)
+        elif platform == "twitter":
+            items = await asyncio.to_thread(get_twitter_direct_items, url)
+            if items:
+                res = await asyncio.to_thread(download_from_direct_items, items)
+            else:
+                res = await asyncio.to_thread(download_twitter_media_fallback, url)
         elif platform == "youtube":
             res = await asyncio.to_thread(download_youtube_video, url)
         else:
@@ -639,10 +650,11 @@ async def handle_media_message(message: Message):
     asyncio.create_task(message.bot.send_chat_action(chat_id=message.chat.id, action="upload_video"))
 
     direct_items: List[Dict[str, Any]] = []
-    if platform == "instagram":
+    if platform in ("instagram", "twitter"):
+        extract_fn = get_direct_media_items if platform == "instagram" else get_twitter_direct_items
         try:
             direct_items = await asyncio.wait_for(
-                asyncio.to_thread(get_direct_media_items, url),
+                asyncio.to_thread(extract_fn, url),
                 timeout=25,
             )
         except Exception as e:
@@ -672,7 +684,7 @@ async def handle_media_message(message: Message):
             except Exception as e:
                 logger.info(f"Direct URL orqali yuborish o'xshamadi ({time.monotonic() - t_start:.2f}s): {e}")
 
-    # Lokal yuklash (Instagram zaxira, TikTok, Facebook)
+    # Lokal yuklash (Instagram zaxira, Twitter zaxira, TikTok, Facebook)
     result: DownloadResult = None
     try:
         if platform == "tiktok":
@@ -681,6 +693,8 @@ async def handle_media_message(message: Message):
             result = await asyncio.to_thread(download_facebook_media, url)
         elif direct_items:
             result = await asyncio.to_thread(download_from_direct_items, direct_items)
+        elif platform == "twitter":
+            result = await asyncio.to_thread(download_twitter_media_fallback, url)
         else:
             result = await asyncio.to_thread(download_instagram_media_fallback, url)
 
