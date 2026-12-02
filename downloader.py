@@ -27,7 +27,7 @@ TIKTOK_REGEX = re.compile(
 )
 
 YOUTUBE_URL_REGEX = re.compile(
-    r'(https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|watch\?[^\s]+)|youtu\.be/[A-Za-z0-9_-]+))',
+    r'(https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|watch\?[^\s]+)|youtu\.be/[A-Za-z0-9_-]+))',
     re.IGNORECASE,
 )
 
@@ -233,6 +233,49 @@ def download_from_direct_items(items: List[Dict[str, Any]]) -> DownloadResult:
     return DownloadResult(folder_path=target_dir, files=files)
 
 
+def _select_youtube_format(info: Dict[str, Any], max_bytes: int = 47 * 1024 * 1024) -> str:
+    """
+    Telegram 50 MB limitiga sig'adigan eng sifatli YouTube MP4 formatini tanlaydi
+    (avval H.264/avc1 va 1080p/720p/480p/360p bo'yicha saralaydi).
+    """
+    formats = info.get("formats") or []
+    audios = [
+        f for f in formats
+        if f.get("ext") == "m4a" and f.get("vcodec") == "none" and f.get("acodec") != "none"
+    ]
+    audios.sort(key=lambda f: f.get("abr") or 0, reverse=True)
+
+    videos = [
+        f for f in formats
+        if f.get("ext") == "mp4"
+        and f.get("vcodec") not in (None, "none")
+        and (f.get("height") or 0) <= 1080
+    ]
+    # H.264 (avc1) hamma telefonlarda muammosiz ochiladi, shuning uchun ustunlik beramiz
+    videos.sort(
+        key=lambda f: (
+            f.get("height") or 0,
+            1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
+            f.get("tbr") or 0,
+        ),
+        reverse=True,
+    )
+
+    for v in videos:
+        v_size = v.get("filesize") or v.get("filesize_approx") or 0
+        has_audio = v.get("acodec") not in (None, "none")
+        if has_audio:
+            if not v_size or v_size <= max_bytes:
+                return str(v["format_id"])
+        else:
+            for a in audios:
+                a_size = a.get("filesize") or a.get("filesize_approx") or 0
+                if (not v_size and not a_size) or (v_size + a_size <= max_bytes):
+                    return f"{v['format_id']}+{a['format_id']}"
+
+    return "best[ext=mp4]/best"
+
+
 def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram") -> List[Path]:
     """yt_dlp orqali Instagram, TikTok yoki YouTube videosini yuklaydi."""
     out_tmpl = str(target_dir / '%(id)s_%(autonumber)02d.%(ext)s')
@@ -254,13 +297,12 @@ def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram"
     }
 
     if platform == "youtube":
-        ydl_opts['format'] = (
-            'bestvideo[ext=mp4][height<=1080][filesize?<42M]+bestaudio[ext=m4a][filesize?<10M]/'
-            'bestvideo[ext=mp4][height<=720][filesize?<42M]+bestaudio[ext=m4a]/'
-            'best[ext=mp4][filesize?<48M]/best[ext=mp4]/best'
-        )
         ydl_opts['merge_output_format'] = 'mp4'
         ydl_opts['extractor_args'] = {'youtube': {'player_client': ['android_vr']}}
+        # Avval formatlar hajmini tekshirib, 50 MB dan oshmaydigan eng sifatlisini tanlaymiz
+        with yt_dlp.YoutubeDL({**ydl_opts, 'skip_download': True}) as ydl_probe:
+            info = ydl_probe.extract_info(url, download=False)
+            ydl_opts['format'] = _select_youtube_format(info) if info else 'best[ext=mp4]/best'
     else:
         ydl_opts['format'] = 'best[ext=mp4]/best'
 

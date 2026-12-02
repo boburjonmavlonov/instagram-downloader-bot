@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from downloader import (
     DownloadResult,
+    _select_youtube_format,
     extract_instagram_url,
     extract_media_url,
     get_direct_media_items,
@@ -64,6 +65,20 @@ class TestMediaDownloaderBot(unittest.TestCase):
             extract_media_url("https://youtu.be/jNQXAC9IVRw?si=abcdef"),
             ("youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
         )
+        self.assertEqual(
+            extract_media_url("https://music.youtube.com/watch?v=jNQXAC9IVRw"),
+            ("youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+        )
+
+    def test_select_youtube_format_respects_50mb_limit(self):
+        fake_info = {
+            "formats": [
+                {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1", "acodec": "none", "filesize": 75 * 1024 * 1024, "tbr": 3000},
+                {"format_id": "136", "ext": "mp4", "height": 720, "vcodec": "avc1", "acodec": "none", "filesize": 25 * 1024 * 1024, "tbr": 1500},
+                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 3 * 1024 * 1024, "abr": 128},
+            ]
+        }
+        self.assertEqual(_select_youtube_format(fake_info), "136+140")
 
     def test_no_supported_url(self):
         text = "Bu yerda link yo'q, faqat https://google.com bor"
