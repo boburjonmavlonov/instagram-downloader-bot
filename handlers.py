@@ -27,7 +27,8 @@ from downloader import (
     download_from_direct_items,
     download_instagram_media_fallback,
     download_tiktok_media,
-    download_youtube_shorts_media,
+    download_youtube_audio,
+    download_youtube_video,
     extract_media_url,
     get_direct_media_items,
     is_video_file,
@@ -48,10 +49,10 @@ CAPTION_TEXT = "@qadimiy_ozbek_bot yordamida yuklab olindi. Bot guruh xabarlarin
 PLATFORM_NAMES = {
     "instagram": "Instagram",
     "tiktok": "TikTok",
-    "youtube_shorts": "YouTube Shorts",
+    "youtube": "YouTube",
 }
 
-# So'nggi yuborilgan videolar manbasini saqlash (20MB dan katta videolar va YT subtitrlar uchun)
+# So'nggi yuborilgan videolar va YouTube tanlov xabarlari manbasini saqlash
 MAX_CACHE_SIZE = 500
 VIDEO_SOURCE_CACHE: OrderedDict[str, Dict[str, str]] = OrderedDict()
 
@@ -66,6 +67,19 @@ def _cache_video_source(chat_id: int, message_id: int, platform: str, url: str) 
 
 def _get_cached_video_source(chat_id: int, message_id: int) -> Optional[Dict[str, str]]:
     return VIDEO_SOURCE_CACHE.get(f"{chat_id}:{message_id}")
+
+
+def _resolve_youtube_url_from_prompt(prompt_msg: Message) -> Optional[str]:
+    """Keshdan yoki reply qilingan asl xabardan YouTube havolasini tiklaydi."""
+    cached = _get_cached_video_source(prompt_msg.chat.id, prompt_msg.message_id)
+    if cached and cached.get("url"):
+        return cached["url"]
+    if prompt_msg.reply_to_message:
+        orig_text = prompt_msg.reply_to_message.text or prompt_msg.reply_to_message.caption or ""
+        extracted = extract_media_url(orig_text)
+        if extracted and extracted[0] == "youtube":
+            return extracted[1]
+    return None
 
 
 def build_script_keyboard() -> InlineKeyboardMarkup:
@@ -88,13 +102,28 @@ def build_lang_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def build_youtube_format_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎬 Video (MP4)", callback_data="yt:video"),
+                InlineKeyboardButton(text="🎵 Audio (MP3)", callback_data="yt:audio"),
+            ],
+            [
+                InlineKeyboardButton(text="📝 Skript (Matn)", callback_data="yt:script"),
+            ],
+        ]
+    )
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message):
     if message.chat.type == ChatType.PRIVATE:
         text = (
             "👋 <b>Assalomu alaykum!</b>\n\n"
-            "Men <b>Instagram</b>, <b>TikTok</b> va <b>YouTube Shorts</b>'dan video/rasmlarni yuklab beruvchi botman.\n\n"
-            "🔹 Menga yoki guruhga havola yuboring — videoni yuklab, tagiga <b>📝 Skript (Matn)</b> tugmasini qo'shib beraman.\n"
+            "Men <b>Instagram</b>, <b>TikTok</b> va <b>YouTube</b>'dan video/audio yuklab beruvchi botman.\n\n"
+            "🔹 <b>Instagram / TikTok</b> link tashlansa — darhol video/rasm yuboraman.\n"
+            "🔹 <b>YouTube</b> link tashlansa — Video (MP4), Audio (MP3) yoki Skript tanlash imkonini beraman.\n"
             "🔹 Shuningdek, istalgan videoga <code>/script</code> deb reply qilsangiz, undagi nutq matnini chiqarib beraman!\n\n"
             "⚠️ <b>Guruhda ishlashi uchun:</b>\n"
             "Botni guruhga qo'shing va @BotFather -> <code>/setprivacy</code> -> <b>Disable</b> qiling (yoki botni admin qiling)."
@@ -102,7 +131,7 @@ async def cmd_start(message: Message):
     else:
         text = (
             "🤖 <b>Media Downloader Bot guruhda faol!</b>\n\n"
-            "Guruhga Instagram, TikTok yoki YouTube Shorts havolasi tashlansa, reply qilib video/rasmni tashlab beraman."
+            "Guruhga Instagram, TikTok yoki YouTube havolasi tashlansa, reply qilib yuklab beraman."
         )
     await message.reply(text, parse_mode="HTML")
 
@@ -114,7 +143,7 @@ async def cmd_help(message: Message):
         "1. <b>Qo'llab-quvvatlanadigan saytlar:</b>\n"
         "• Instagram (Reels, Post, Karusel)\n"
         "• TikTok (watermarksiz video va rasm karusellar)\n"
-        "• YouTube Shorts\n\n"
+        "• YouTube va YouTube Shorts (Video MP4, Audio MP3 yoki Skript)\n\n"
         "2. <b>Video skripti (matni):</b>\n"
         "Har bir yuborilgan video ostida <b>📝 Skript (Matn)</b> tugmasi bo'ladi. "
         "Yoki istalgan videoga <code>/script</code> deb reply qiling."
@@ -215,7 +244,6 @@ async def _send_transcript_reply(target_msg: Message, transcript: str) -> None:
         )
         return
 
-    # Uzun skriptlarni bo'laklab yuborish
     chunks = [safe_text[i:i + max_chunk] for i in range(0, len(safe_text), max_chunk)]
     for idx, chunk in enumerate(chunks, start=1):
         header = f"📝 <b>Video skripti ({idx}/{len(chunks)}):</b>\n\n"
@@ -249,8 +277,8 @@ async def _obtain_video_file_for_transcript(
         url = cached_source["url"]
         if platform == "tiktok":
             res = await asyncio.to_thread(download_tiktok_media, url)
-        elif platform == "youtube_shorts":
-            res = await asyncio.to_thread(download_youtube_shorts_media, url)
+        elif platform == "youtube":
+            res = await asyncio.to_thread(download_youtube_video, url)
         else:
             items = await asyncio.to_thread(get_direct_media_items, url)
             if items:
@@ -270,8 +298,8 @@ async def _run_transcription_for_message(
 ) -> str:
     cached_source = _get_cached_video_source(video_msg.chat.id, video_msg.message_id)
 
-    # 1. YouTube Shorts uchun avval tezkor tayyor subtitrni tekshiramiz
-    if cached_source and cached_source.get("platform") == "youtube_shorts":
+    # 1. YouTube uchun avval tezkor tayyor subtitrni tekshiramiz
+    if cached_source and cached_source.get("platform") == "youtube":
         yt_sub = await extract_youtube_subtitles(cached_source["url"])
         if yt_sub:
             return yt_sub
@@ -298,10 +326,9 @@ async def cmd_script(message: Message):
         return
 
     cached = _get_cached_video_source(target.chat.id, target.message_id)
-    is_yt = bool(cached and cached.get("platform") == "youtube_shorts")
+    is_yt = bool(cached and cached.get("platform") == "youtube")
 
     if not has_auto_ai_transcriber() and not is_yt:
-        # Kalitsiz rejimda foydalanuvchidan tilni tanlashni so'raymiz (yoki video ostiga tugma)
         await target.reply(
             "🌐 Videoda qaysi tilda gapirilgan? Tanlang:",
             reply_markup=build_lang_keyboard(),
@@ -321,6 +348,151 @@ async def cmd_script(message: Message):
         await status.edit_text(f"❌ Skript chiqarib bo'lmadi: {html.escape(str(e))}", parse_mode="HTML")
 
 
+@router.callback_query(F.data.startswith("yt:"))
+async def handle_youtube_format_callback(callback: CallbackQuery):
+    """YouTube uchun Video (MP4), Audio (MP3) yoki Skript tanlovini bajaradi."""
+    choice = callback.data.split(":", 1)[1]
+    prompt_msg = callback.message
+
+    if not prompt_msg:
+        await callback.answer("❌ Xabar topilmadi.", show_alert=True)
+        return
+
+    url = _resolve_youtube_url_from_prompt(prompt_msg)
+    if not url:
+        await callback.answer("❌ YouTube havolasi topilmadi.", show_alert=True)
+        return
+
+    reply_target = prompt_msg.reply_to_message or prompt_msg
+
+    # Skript tanlanganda
+    if choice.startswith("script"):
+        lang_parts = choice.split("_", 1)
+        if len(lang_parts) == 1:
+            await callback.answer("📝 Skript olinmoqda...")
+            await prompt_msg.edit_text("📝 <b>YouTube skripti olinmoqda...</b>", parse_mode="HTML")
+            yt_sub = await extract_youtube_subtitles(url)
+            if yt_sub:
+                await _send_transcript_reply(reply_target, yt_sub)
+                try:
+                    await prompt_msg.delete()
+                except Exception:
+                    pass
+                return
+
+            if not has_auto_ai_transcriber():
+                await prompt_msg.edit_text(
+                    "🌐 Subtitr topilmadi. Videoda qaysi tilda gapirilgan? Tanlang:",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[
+                            InlineKeyboardButton(text="🇺🇿 O'zbek", callback_data="yt:script_uz-UZ"),
+                            InlineKeyboardButton(text="🇷🇺 Русский", callback_data="yt:script_ru-RU"),
+                            InlineKeyboardButton(text="🇺🇸 English", callback_data="yt:script_en-US"),
+                        ]]
+                    ),
+                )
+                return
+            lang = "uz-UZ"
+        else:
+            lang = lang_parts[1]
+            await callback.answer("📝 Skript tayyorlanmoqda...")
+            await prompt_msg.edit_text(
+                f"📝 <b>Skript tayyorlanmoqda...</b> {LANG_LABELS.get(lang, '')}".strip(),
+                parse_mode="HTML",
+            )
+
+        res: DownloadResult = None
+        try:
+            res = await asyncio.to_thread(download_youtube_audio, url)
+            transcript = await transcribe_video_file(res.files[0], lang=lang)
+            await _send_transcript_reply(reply_target, transcript)
+            try:
+                await prompt_msg.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            logger.error(f"YouTube skript xatosi ({url}): {e}")
+            await prompt_msg.edit_text(
+                f"❌ <b>Skript chiqarib bo'lmadi:</b> {html.escape(str(e))}",
+                parse_mode="HTML",
+            )
+            if prompt_msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+                asyncio.create_task(auto_delete_message(prompt_msg, delay=ERROR_MESSAGE_TTL))
+        finally:
+            if res:
+                res.cleanup()
+        return
+
+    # Video yoki Audio tanlanganda
+    t_start = time.monotonic()
+    await callback.answer("⏳ Yuklanmoqda...")
+    label = "Audio (MP3)" if choice == "audio" else "Video (MP4)"
+    await prompt_msg.edit_text(f"⏳ <b>YouTube {label} yuklanmoqda...</b>", parse_mode="HTML")
+    asyncio.create_task(
+        callback.bot.send_chat_action(
+            chat_id=prompt_msg.chat.id,
+            action="upload_audio" if choice == "audio" else "upload_video",
+        )
+    )
+
+    result: DownloadResult = None
+    try:
+        if choice == "audio":
+            result = await asyncio.to_thread(download_youtube_audio, url)
+            audio_path = result.files[0]
+            await callback.bot.send_audio(
+                chat_id=prompt_msg.chat.id,
+                audio=FSInputFile(audio_path),
+                caption=CAPTION_TEXT,
+                title=result.title,
+                performer=result.performer,
+                duration=result.duration,
+                reply_to_message_id=reply_target.message_id,
+            )
+        else:
+            result = await asyncio.to_thread(download_youtube_video, url)
+            video_path = result.files[0]
+            payload = await asyncio.to_thread(_prepare_video_payload, video_path)
+            meta = payload["meta"]
+            thumb_path = payload["thumb_path"]
+            thumb_input = FSInputFile(thumb_path) if thumb_path else None
+
+            sent_video_msg = await callback.bot.send_video(
+                chat_id=prompt_msg.chat.id,
+                video=FSInputFile(video_path),
+                caption=CAPTION_TEXT,
+                width=meta.get("width"),
+                height=meta.get("height"),
+                duration=meta.get("duration"),
+                thumbnail=thumb_input,
+                supports_streaming=True,
+                reply_markup=build_script_keyboard(),
+                reply_to_message_id=reply_target.message_id,
+            )
+            _cache_video_source(sent_video_msg.chat.id, sent_video_msg.message_id, "youtube", url)
+
+        logger.info(f"YouTube {choice} {time.monotonic() - t_start:.2f}s da yuborildi: {url}")
+        try:
+            await prompt_msg.delete()
+        except Exception:
+            pass
+
+    except Exception as e:
+        logger.error(f"YouTube {choice} xatosi ({url}): {e}")
+        try:
+            await prompt_msg.edit_text(
+                f"❌ <b>YouTube {label} yuklab bo'lmadi!</b>\n\nSabab: {html.escape(str(e))}",
+                parse_mode="HTML",
+            )
+            if prompt_msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+                asyncio.create_task(auto_delete_message(prompt_msg, delay=ERROR_MESSAGE_TTL))
+        except Exception:
+            pass
+    finally:
+        if result:
+            result.cleanup()
+
+
 @router.callback_query(F.data.startswith("script:"))
 async def handle_script_callback(callback: CallbackQuery):
     action = callback.data.split(":", 1)[1]
@@ -331,10 +503,9 @@ async def handle_script_callback(callback: CallbackQuery):
         return
 
     cached = _get_cached_video_source(video_msg.chat.id, video_msg.message_id)
-    is_yt = bool(cached and cached.get("platform") == "youtube_shorts")
+    is_yt = bool(cached and cached.get("platform") == "youtube")
 
     if action == "auto":
-        # Agar AI kalit yo'q bo'lsa va YouTube subtitr ham ehtimoli bo'lmasa — til tanlash tugmalarini chiqaramiz
         if not has_auto_ai_transcriber() and not is_yt:
             await callback.message.edit_reply_markup(reply_markup=build_lang_keyboard())
             await callback.answer("Videodagi tilni tanlang 👇")
@@ -357,7 +528,6 @@ async def handle_script_callback(callback: CallbackQuery):
             await status.delete()
         except Exception:
             pass
-        # Tugmani asl holiga qaytarish
         try:
             await video_msg.edit_reply_markup(reply_markup=build_script_keyboard())
         except Exception:
@@ -384,6 +554,17 @@ async def handle_media_message(message: Message):
         return
 
     platform, url = extracted
+
+    # YouTube havolalari uchun foydalanuvchidan Video yoki Audio format tanlashni so'raymiz
+    if platform == "youtube":
+        prompt_msg = await message.reply(
+            "🎬 <b>YouTube link aniqlandi!</b>\nQaysi formatda yuklab beray?",
+            reply_markup=build_youtube_format_keyboard(),
+            parse_mode="HTML",
+        )
+        _cache_video_source(prompt_msg.chat.id, prompt_msg.message_id, "youtube", url)
+        return
+
     platform_name = PLATFORM_NAMES.get(platform, "Media")
     t_start = time.monotonic()
 
@@ -420,13 +601,11 @@ async def handle_media_message(message: Message):
             except Exception as e:
                 logger.info(f"Direct URL orqali yuborish o'xshamadi ({time.monotonic() - t_start:.2f}s): {e}")
 
-    # Lokal yuklash (Instagram zaxira, TikTok, YouTube Shorts)
+    # Lokal yuklash (Instagram zaxira, TikTok)
     result: DownloadResult = None
     try:
         if platform == "tiktok":
             result = await asyncio.to_thread(download_tiktok_media, url)
-        elif platform == "youtube_shorts":
-            result = await asyncio.to_thread(download_youtube_shorts_media, url)
         elif direct_items:
             result = await asyncio.to_thread(download_from_direct_items, direct_items)
         else:
@@ -503,7 +682,7 @@ async def handle_media_message(message: Message):
         except Exception:
             pass
 
-        if AUTO_SCRIPT and sent_video_msg and (has_auto_ai_transcriber() or platform == "youtube_shorts"):
+        if AUTO_SCRIPT and sent_video_msg and has_auto_ai_transcriber():
             asyncio.create_task(_auto_send_script(message.bot, sent_video_msg))
 
     except Exception as e:

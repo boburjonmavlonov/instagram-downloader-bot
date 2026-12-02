@@ -26,13 +26,14 @@ TIKTOK_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-YOUTUBE_SHORTS_REGEX = re.compile(
-    r'(https?://(?:(?:www|m)\.)?youtube\.com/shorts/[A-Za-z0-9_-]+)',
+YOUTUBE_URL_REGEX = re.compile(
+    r'(https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|watch\?[^\s]+)|youtu\.be/[A-Za-z0-9_-]+))',
     re.IGNORECASE,
 )
 
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.heic'}
+AUDIO_EXTENSIONS = {'.mp3', '.m4a', '.ogg', '.opus', '.wav'}
 DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     'Accept': '*/*',
@@ -40,23 +41,53 @@ DEFAULT_HEADERS = {
 }
 
 
+def _normalize_youtube_url(raw_url: str) -> Optional[str]:
+    """YouTube URL'dan playlist/tracking parametrlarni tozalab, canonical URL qaytaradi."""
+    parsed = urllib.parse.urlparse(raw_url)
+    host = parsed.netloc.lower()
+    path = parsed.path.rstrip('/')
+
+    if 'youtu.be' in host:
+        vid = path.lstrip('/').split('/')[0]
+        return f"https://www.youtube.com/watch?v={vid}" if vid else None
+
+    if path.startswith('/shorts/'):
+        vid = path.split('/')[2] if len(path.split('/')) > 2 else ''
+        return f"https://www.youtube.com/shorts/{vid}" if vid else None
+
+    if path.startswith('/live/'):
+        vid = path.split('/')[2] if len(path.split('/')) > 2 else ''
+        return f"https://www.youtube.com/watch?v={vid}" if vid else None
+
+    if path == '/watch':
+        qs = urllib.parse.parse_qs(parsed.query)
+        vid = (qs.get('v') or [''])[0]
+        return f"https://www.youtube.com/watch?v={vid}" if vid else None
+
+    return None
+
+
 def extract_media_url(text: str) -> Optional[Tuple[str, str]]:
     """
-    Xabar matnidan Instagram, TikTok yoki YouTube Shorts havolasini aniqlaydi.
+    Xabar matnidan Instagram, TikTok yoki YouTube havolasini aniqlaydi.
     Qaytaradi: (platform, clean_url) yoki None.
     """
     if not text:
         return None
 
-    for platform, pattern in (
-        ("instagram", INSTAGRAM_REGEX),
-        ("tiktok", TIKTOK_REGEX),
-        ("youtube_shorts", YOUTUBE_SHORTS_REGEX),
-    ):
-        match = pattern.search(text)
-        if match:
-            url = match.group(1).split('?')[0].rstrip('/')
-            return platform, url
+    ig_match = INSTAGRAM_REGEX.search(text)
+    if ig_match:
+        return "instagram", ig_match.group(1).split('?')[0].rstrip('/')
+
+    tt_match = TIKTOK_REGEX.search(text)
+    if tt_match:
+        return "tiktok", tt_match.group(1).split('?')[0].rstrip('/')
+
+    yt_match = YOUTUBE_URL_REGEX.search(text)
+    if yt_match:
+        clean_yt = _normalize_youtube_url(yt_match.group(1))
+        if clean_yt:
+            return "youtube", clean_yt
 
     return None
 
@@ -88,10 +119,21 @@ def resolve_redirect_if_needed(url: str) -> str:
 
 
 class DownloadResult:
-    def __init__(self, folder_path: Path, files: List[Path], caption: Optional[str] = None):
+    def __init__(
+        self,
+        folder_path: Path,
+        files: List[Path],
+        caption: Optional[str] = None,
+        title: Optional[str] = None,
+        performer: Optional[str] = None,
+        duration: Optional[int] = None,
+    ):
         self.folder_path = folder_path
         self.files = files
         self.caption = caption
+        self.title = title
+        self.performer = performer
+        self.duration = duration
 
     def cleanup(self):
         """Vaqtinchalik yuklangan fayllar va papkani o'chiradi."""
@@ -108,6 +150,10 @@ def is_video_file(path: Path) -> bool:
 
 def is_image_file(path: Path) -> bool:
     return path.suffix.lower() in IMAGE_EXTENSIONS
+
+
+def is_audio_file(path: Path) -> bool:
+    return path.suffix.lower() in AUDIO_EXTENSIONS
 
 
 def get_direct_media_items(url: str) -> List[Dict[str, Any]]:
@@ -188,14 +234,14 @@ def download_from_direct_items(items: List[Dict[str, Any]]) -> DownloadResult:
 
 
 def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram") -> List[Path]:
-    """yt_dlp orqali Instagram, TikTok yoki YouTube Shorts yuklaydi."""
+    """yt_dlp orqali Instagram, TikTok yoki YouTube videosini yuklaydi."""
     out_tmpl = str(target_dir / '%(id)s_%(autonumber)02d.%(ext)s')
     ydl_opts: Dict[str, Any] = {
         'outtmpl': out_tmpl,
         'quiet': True,
         'no_warnings': True,
         'noprogress': True,
-        'noplaylist': False,
+        'noplaylist': True,
         'socket_timeout': 15,
         'retries': 1,
         'http_headers': {
@@ -207,8 +253,12 @@ def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram"
         },
     }
 
-    if platform == "youtube_shorts":
-        ydl_opts['format'] = 'bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+    if platform == "youtube":
+        ydl_opts['format'] = (
+            'bestvideo[ext=mp4][height<=1080][filesize?<42M]+bestaudio[ext=m4a][filesize?<10M]/'
+            'bestvideo[ext=mp4][height<=720][filesize?<42M]+bestaudio[ext=m4a]/'
+            'best[ext=mp4][filesize?<48M]/best[ext=mp4]/best'
+        )
         ydl_opts['merge_output_format'] = 'mp4'
         ydl_opts['extractor_args'] = {'youtube': {'player_client': ['android_vr']}}
     else:
@@ -249,7 +299,6 @@ def _download_tiktok_via_tikwm(url: str, target_dir: Path) -> List[Path]:
                 files.append(out_path)
         return files
 
-    # Video URL tanlash (50 MB limitiga qarab hdplay yoki play)
     hd_url = data.get("hdplay")
     hd_size = data.get("hd_size") or 0
     play_url = data.get("play")
@@ -299,8 +348,8 @@ def download_tiktok_media(url: str) -> DownloadResult:
     return DownloadResult(folder_path=target_dir, files=valid_files)
 
 
-def download_youtube_shorts_media(url: str) -> DownloadResult:
-    """YouTube Shorts videosini yuklaydi."""
+def download_youtube_video(url: str) -> DownloadResult:
+    """YouTube video / Shorts ni MP4 formatda yuklaydi."""
     t0 = time.monotonic()
     session_id = f"yt_{uuid.uuid4().hex[:10]}"
     target_dir = DOWNLOAD_DIR / session_id
@@ -308,21 +357,79 @@ def download_youtube_shorts_media(url: str) -> DownloadResult:
 
     files: List[Path] = []
     try:
-        files = download_with_yt_dlp(url, target_dir, platform="youtube_shorts")
+        files = download_with_yt_dlp(url, target_dir, platform="youtube")
     except Exception as e:
-        logger.error(f"YouTube Shorts yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
+        logger.error(f"YouTube video yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
 
     if not files:
         shutil.rmtree(target_dir, ignore_errors=True)
-        raise RuntimeError("YouTube Shorts videosini yuklab bo'lmadi.")
+        raise RuntimeError("YouTube videosini yuklab bo'lmadi.")
 
     valid_files = [f for f in files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
     if not valid_files:
         shutil.rmtree(target_dir, ignore_errors=True)
-        raise ValueError("Yuklangan YouTube Shorts hajmi 50 MB dan oshib ketdi.")
+        raise ValueError("YouTube video hajmi 50 MB dan oshib ketdi.")
 
-    logger.info(f"YouTube Shorts ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
+    logger.info(f"YouTube video ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
     return DownloadResult(folder_path=target_dir, files=valid_files)
+
+
+def download_youtube_audio(url: str) -> DownloadResult:
+    """YouTube video / Shorts dan MP3 audio yuklaydi."""
+    t0 = time.monotonic()
+    session_id = f"yta_{uuid.uuid4().hex[:10]}"
+    target_dir = DOWNLOAD_DIR / session_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    ydl_opts: Dict[str, Any] = {
+        'outtmpl': str(target_dir / '%(id)s.%(ext)s'),
+        'quiet': True,
+        'no_warnings': True,
+        'noprogress': True,
+        'noplaylist': True,
+        'format': 'bestaudio[ext=m4a]/bestaudio/best',
+        'extractor_args': {'youtube': {'player_client': ['android_vr']}},
+        'socket_timeout': 15,
+        'retries': 1,
+        'postprocessors': [{
+            'key': 'FFmpegExtractAudio',
+            'preferredcodec': 'mp3',
+            'preferredquality': '192',
+        }],
+    }
+
+    title = None
+    performer = None
+    duration = None
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info:
+                title = info.get("title")
+                performer = info.get("uploader") or info.get("channel")
+                dur = info.get("duration")
+                duration = int(dur) if dur else None
+    except Exception as e:
+        logger.error(f"YouTube audio yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
+
+    audio_files = [f for f in sorted(target_dir.iterdir()) if f.is_file() and is_audio_file(f)]
+    if not audio_files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise RuntimeError("YouTube audiosini yuklab bo'lmadi.")
+
+    valid_files = [f for f in audio_files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
+    if not valid_files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise ValueError("Yuklangan audio hajmi 50 MB dan oshib ketdi.")
+
+    logger.info(f"YouTube audio ({valid_files[0].name}) {time.monotonic() - t0:.2f}s da yuklandi")
+    return DownloadResult(
+        folder_path=target_dir,
+        files=valid_files,
+        title=title,
+        performer=performer,
+        duration=duration,
+    )
 
 
 def download_instagram_media_fallback(url: str) -> DownloadResult:

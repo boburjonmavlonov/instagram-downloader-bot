@@ -7,6 +7,7 @@ from downloader import (
     extract_instagram_url,
     extract_media_url,
     get_direct_media_items,
+    is_audio_file,
     is_image_file,
     is_video_file,
 )
@@ -46,14 +47,22 @@ class TestMediaDownloaderBot(unittest.TestCase):
             ("tiktok", "https://vt.tiktok.com/ZS2xyz789"),
         )
 
-    def test_extract_youtube_shorts(self):
+    def test_extract_youtube_variants(self):
         self.assertEqual(
             extract_media_url("https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share"),
-            ("youtube_shorts", "https://www.youtube.com/shorts/dQw4w9WgXcQ"),
+            ("youtube", "https://www.youtube.com/shorts/dQw4w9WgXcQ"),
         )
         self.assertEqual(
             extract_media_url("https://m.youtube.com/shorts/abc_123-XYZ"),
-            ("youtube_shorts", "https://m.youtube.com/shorts/abc_123-XYZ"),
+            ("youtube", "https://www.youtube.com/shorts/abc_123-XYZ"),
+        )
+        self.assertEqual(
+            extract_media_url("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL123&t=5s"),
+            ("youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+        )
+        self.assertEqual(
+            extract_media_url("https://youtu.be/jNQXAC9IVRw?si=abcdef"),
+            ("youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
         )
 
     def test_no_supported_url(self):
@@ -70,6 +79,10 @@ class TestMediaDownloaderBot(unittest.TestCase):
         self.assertTrue(is_image_file(Path("photo.PNG")))
         self.assertTrue(is_image_file(Path("photo.webp")))
         self.assertFalse(is_image_file(Path("video.mp4")))
+
+        self.assertTrue(is_audio_file(Path("track.mp3")))
+        self.assertTrue(is_audio_file(Path("track.M4A")))
+        self.assertFalse(is_audio_file(Path("video.mp4")))
 
     def test_download_result_cleanup(self):
         temp_dir = Path("./downloads/test_clean_dir")
