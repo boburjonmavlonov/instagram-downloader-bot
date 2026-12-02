@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import shutil
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -11,8 +12,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import parth_dl
 import yt_dlp
+from pytubefix import YouTube
 
-from config import COOKIES_FILE, DOWNLOAD_DIR, MAX_FILE_SIZE_BYTES
+from config import COOKIES_FILE, DOWNLOAD_DIR, MAX_FILE_SIZE_BYTES, YOUTUBE_COOKIES_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,15 @@ DEFAULT_HEADERS = {
     'Accept': '*/*',
     'Referer': 'https://www.instagram.com/',
 }
+
+# YouTube uchun bir nechta client ketma-ket sinab ko'riladi (cloud/lokal farqini yengish uchun)
+YOUTUBE_CLIENT_CANDIDATES: List[Optional[List[str]]] = [
+    ["android"],
+    ["android_vr"],
+    None,  # yt-dlp default (Render'da deno + yt-dlp-ejs bilan ishlaydi)
+    ["ios"],
+    ["tv"],
+]
 
 
 def _normalize_youtube_url(raw_url: str) -> Optional[str]:
@@ -251,7 +262,6 @@ def _select_youtube_format(info: Dict[str, Any], max_bytes: int = 47 * 1024 * 10
         and f.get("vcodec") not in (None, "none")
         and (f.get("height") or 0) <= 1080
     ]
-    # H.264 (avc1) hamma telefonlarda muammosiz ochiladi, shuning uchun ustunlik beramiz
     videos.sort(
         key=lambda f: (
             f.get("height") or 0,
@@ -276,8 +286,25 @@ def _select_youtube_format(info: Dict[str, Any], max_bytes: int = 47 * 1024 * 10
     return "best[ext=mp4]/best"
 
 
+def _get_youtube_cookiefile() -> Optional[str]:
+    if YOUTUBE_COOKIES_FILE.exists() and YOUTUBE_COOKIES_FILE.stat().st_size > 0:
+        return str(YOUTUBE_COOKIES_FILE)
+    if COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0:
+        return str(COOKIES_FILE)
+    return None
+
+
+def _clean_yt_error(err: Exception) -> str:
+    msg = str(err).replace("ERROR: ", "").strip()
+    if "Sign in to confirm you" in msg or "bot" in msg.lower():
+        return "YouTube server IP'ni chekladi (bot tekshiruvi). YOUTUBE_COOKIES qo'shish talab etiladi."
+    if len(msg) > 180:
+        msg = msg[:180] + "..."
+    return msg
+
+
 def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram") -> List[Path]:
-    """yt_dlp orqali Instagram, TikTok yoki YouTube videosini yuklaydi."""
+    """yt_dlp orqali Instagram yoki TikTok mediasini yuklaydi."""
     out_tmpl = str(target_dir / '%(id)s_%(autonumber)02d.%(ext)s')
     ydl_opts: Dict[str, Any] = {
         'outtmpl': out_tmpl,
@@ -285,6 +312,7 @@ def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram"
         'no_warnings': True,
         'noprogress': True,
         'noplaylist': True,
+        'format': 'best[ext=mp4]/best',
         'socket_timeout': 15,
         'retries': 1,
         'http_headers': {
@@ -295,16 +323,6 @@ def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram"
             ),
         },
     }
-
-    if platform == "youtube":
-        ydl_opts['merge_output_format'] = 'mp4'
-        ydl_opts['extractor_args'] = {'youtube': {'player_client': ['android_vr']}}
-        # Avval formatlar hajmini tekshirib, 50 MB dan oshmaydigan eng sifatlisini tanlaymiz
-        with yt_dlp.YoutubeDL({**ydl_opts, 'skip_download': True}) as ydl_probe:
-            info = ydl_probe.extract_info(url, download=False)
-            ydl_opts['format'] = _select_youtube_format(info) if info else 'best[ext=mp4]/best'
-    else:
-        ydl_opts['format'] = 'best[ext=mp4]/best'
 
     if platform == "instagram" and COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0:
         ydl_opts['cookiefile'] = str(COOKIES_FILE)
@@ -390,81 +408,192 @@ def download_tiktok_media(url: str) -> DownloadResult:
     return DownloadResult(folder_path=target_dir, files=valid_files)
 
 
+def _download_youtube_video_pytubefix(url: str, target_dir: Path) -> List[Path]:
+    """pytubefix orqali zaxira YouTube video yuklash."""
+    for client in ("ANDROID", "ANDROID_VR", "IOS"):
+        try:
+            yt = YouTube(url, client=client)
+            # Avval 50 MB ichidagi progressive stream qidiramiz
+            prog_streams = [
+                s for s in yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc()
+                if not s.filesize or s.filesize <= MAX_FILE_SIZE_BYTES
+            ]
+            if prog_streams:
+                out = prog_streams[0].download(output_path=str(target_dir), filename="yt_video.mp4")
+                p = Path(out)
+                if p.exists() and p.stat().st_size > 0:
+                    return [p]
+
+            # Adaptive video + audio
+            v_streams = [
+                s for s in yt.streams.filter(adaptive=True, only_video=True, file_extension="mp4").order_by("resolution").desc()
+                if (int(str(s.resolution or "0").rstrip("p") or 0) <= 1080)
+                and (not s.filesize or s.filesize <= 42 * 1024 * 1024)
+            ]
+            a_stream = yt.streams.get_audio_only()
+            if v_streams and a_stream:
+                v_file = Path(v_streams[0].download(output_path=str(target_dir), filename="v_only.mp4"))
+                a_file = Path(a_stream.download(output_path=str(target_dir), filename="a_only.m4a"))
+                merged = target_dir / "yt_merged.mp4"
+                cmd = ["ffmpeg", "-y", "-i", str(v_file), "-i", str(a_file), "-c", "copy", str(merged)]
+                res = subprocess.run(cmd, capture_output=True, timeout=45)
+                if res.returncode == 0 and merged.exists() and merged.stat().st_size > 0:
+                    return [merged]
+        except Exception as e:
+            logger.warning(f"pytubefix video ({client}) failed: {e}")
+    return []
+
+
+def _download_youtube_audio_pytubefix(url: str, target_dir: Path) -> Tuple[List[Path], Optional[str], Optional[str], Optional[int]]:
+    """pytubefix orqali zaxira YouTube audio (MP3) yuklash."""
+    for client in ("ANDROID", "ANDROID_VR", "IOS"):
+        try:
+            yt = YouTube(url, client=client)
+            a_stream = yt.streams.get_audio_only()
+            if not a_stream:
+                continue
+            raw_path = Path(a_stream.download(output_path=str(target_dir), filename="raw_audio.m4a"))
+            mp3_path = target_dir / "yt_audio.mp3"
+            cmd = ["ffmpeg", "-y", "-i", str(raw_path), "-vn", "-ab", "192k", str(mp3_path)]
+            res = subprocess.run(cmd, capture_output=True, timeout=45)
+            if res.returncode == 0 and mp3_path.exists() and mp3_path.stat().st_size > 0:
+                return [mp3_path], yt.title, yt.author, int(yt.length) if yt.length else None
+        except Exception as e:
+            logger.warning(f"pytubefix audio ({client}) failed: {e}")
+    return [], None, None, None
+
+
 def download_youtube_video(url: str) -> DownloadResult:
-    """YouTube video / Shorts ni MP4 formatda yuklaydi."""
+    """YouTube video / Shorts ni MP4 formatda yuklaydi (ko'p clientli yt-dlp + pytubefix)."""
     t0 = time.monotonic()
     session_id = f"yt_{uuid.uuid4().hex[:10]}"
     target_dir = DOWNLOAD_DIR / session_id
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    cookiefile = _get_youtube_cookiefile()
+    last_err: Optional[Exception] = None
     files: List[Path] = []
-    try:
-        files = download_with_yt_dlp(url, target_dir, platform="youtube")
-    except Exception as e:
-        logger.error(f"YouTube video yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
+
+    for client in YOUTUBE_CLIENT_CANDIDATES:
+        try:
+            base_opts: Dict[str, Any] = {
+                'outtmpl': str(target_dir / '%(id)s_%(autonumber)02d.%(ext)s'),
+                'quiet': True,
+                'no_warnings': True,
+                'noprogress': True,
+                'noplaylist': True,
+                'merge_output_format': 'mp4',
+                'socket_timeout': 15,
+                'retries': 1,
+            }
+            if client is not None:
+                base_opts['extractor_args'] = {'youtube': {'player_client': client}}
+            if cookiefile:
+                base_opts['cookiefile'] = cookiefile
+
+            with yt_dlp.YoutubeDL({**base_opts, 'skip_download': True}) as ydl_probe:
+                info = ydl_probe.extract_info(url, download=False)
+                base_opts['format'] = _select_youtube_format(info) if info else 'best[ext=mp4]/best'
+
+            with yt_dlp.YoutubeDL(base_opts) as ydl:
+                ydl.download([url])
+
+            files = [f for f in sorted(target_dir.iterdir()) if f.is_file() and is_video_file(f)]
+            if files:
+                logger.info(f"YouTube video yt-dlp ({client}) bilan {time.monotonic() - t0:.2f}s da yuklandi")
+                break
+        except Exception as e:
+            last_err = e
+            logger.warning(f"YouTube video yt-dlp ({client}) xatosi: {e}")
+            # Eski yarim fayllarni tozalaymiz
+            for f in target_dir.iterdir():
+                if f.is_file():
+                    f.unlink(missing_ok=True)
+
+    if not files:
+        files = _download_youtube_video_pytubefix(url, target_dir)
 
     if not files:
         shutil.rmtree(target_dir, ignore_errors=True)
-        raise RuntimeError("YouTube videosini yuklab bo'lmadi.")
+        reason = _clean_yt_error(last_err) if last_err else "YouTube videosini yuklab bo'lmadi."
+        raise RuntimeError(reason)
 
     valid_files = [f for f in files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
     if not valid_files:
         shutil.rmtree(target_dir, ignore_errors=True)
         raise ValueError("YouTube video hajmi 50 MB dan oshib ketdi.")
 
-    logger.info(f"YouTube video ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
     return DownloadResult(folder_path=target_dir, files=valid_files)
 
 
 def download_youtube_audio(url: str) -> DownloadResult:
-    """YouTube video / Shorts dan MP3 audio yuklaydi."""
+    """YouTube video / Shorts dan MP3 audio yuklaydi (ko'p clientli yt-dlp + pytubefix)."""
     t0 = time.monotonic()
     session_id = f"yta_{uuid.uuid4().hex[:10]}"
     target_dir = DOWNLOAD_DIR / session_id
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    ydl_opts: Dict[str, Any] = {
-        'outtmpl': str(target_dir / '%(id)s.%(ext)s'),
-        'quiet': True,
-        'no_warnings': True,
-        'noprogress': True,
-        'noplaylist': True,
-        'format': 'bestaudio[ext=m4a]/bestaudio/best',
-        'extractor_args': {'youtube': {'player_client': ['android_vr']}},
-        'socket_timeout': 15,
-        'retries': 1,
-        'postprocessors': [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'mp3',
-            'preferredquality': '192',
-        }],
-    }
+    cookiefile = _get_youtube_cookiefile()
+    last_err: Optional[Exception] = None
+    audio_files: List[Path] = []
+    title: Optional[str] = None
+    performer: Optional[str] = None
+    duration: Optional[int] = None
 
-    title = None
-    performer = None
-    duration = None
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info:
-                title = info.get("title")
-                performer = info.get("uploader") or info.get("channel")
-                dur = info.get("duration")
-                duration = int(dur) if dur else None
-    except Exception as e:
-        logger.error(f"YouTube audio yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
+    for client in YOUTUBE_CLIENT_CANDIDATES:
+        try:
+            ydl_opts: Dict[str, Any] = {
+                'outtmpl': str(target_dir / '%(id)s.%(ext)s'),
+                'quiet': True,
+                'no_warnings': True,
+                'noprogress': True,
+                'noplaylist': True,
+                'format': 'bestaudio[ext=m4a]/bestaudio/best',
+                'socket_timeout': 15,
+                'retries': 1,
+                'postprocessors': [{
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': 'mp3',
+                    'preferredquality': '192',
+                }],
+            }
+            if client is not None:
+                ydl_opts['extractor_args'] = {'youtube': {'player_client': client}}
+            if cookiefile:
+                ydl_opts['cookiefile'] = cookiefile
 
-    audio_files = [f for f in sorted(target_dir.iterdir()) if f.is_file() and is_audio_file(f)]
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if info:
+                    title = info.get("title")
+                    performer = info.get("uploader") or info.get("channel")
+                    dur = info.get("duration")
+                    duration = int(dur) if dur else None
+
+            audio_files = [f for f in sorted(target_dir.iterdir()) if f.is_file() and is_audio_file(f)]
+            if audio_files:
+                logger.info(f"YouTube audio yt-dlp ({client}) bilan {time.monotonic() - t0:.2f}s da yuklandi")
+                break
+        except Exception as e:
+            last_err = e
+            logger.warning(f"YouTube audio yt-dlp ({client}) xatosi: {e}")
+            for f in target_dir.iterdir():
+                if f.is_file():
+                    f.unlink(missing_ok=True)
+
+    if not audio_files:
+        audio_files, title, performer, duration = _download_youtube_audio_pytubefix(url, target_dir)
+
     if not audio_files:
         shutil.rmtree(target_dir, ignore_errors=True)
-        raise RuntimeError("YouTube audiosini yuklab bo'lmadi.")
+        reason = _clean_yt_error(last_err) if last_err else "YouTube audiosini yuklab bo'lmadi."
+        raise RuntimeError(reason)
 
     valid_files = [f for f in audio_files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
     if not valid_files:
         shutil.rmtree(target_dir, ignore_errors=True)
         raise ValueError("Yuklangan audio hajmi 50 MB dan oshib ketdi.")
 
-    logger.info(f"YouTube audio ({valid_files[0].name}) {time.monotonic() - t0:.2f}s da yuklandi")
     return DownloadResult(
         folder_path=target_dir,
         files=valid_files,

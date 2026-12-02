@@ -1,3 +1,4 @@
+import base64
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -21,8 +22,21 @@ BASE_DIR = Path(__file__).resolve().parent
 DOWNLOAD_DIR = BASE_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-# Cookies file for yt-dlp / instagram if user provides one
+# Cookies files
 COOKIES_FILE = BASE_DIR / "cookies.txt"
+YOUTUBE_COOKIES_FILE = BASE_DIR / "youtube_cookies.txt"
+
+# Ixtiyoriy: Render Environment Variable orqali YouTube cookies berilsa, faylga yozamiz
+_yt_cookies_env = os.getenv("YOUTUBE_COOKIES", "").strip()
+if _yt_cookies_env:
+    try:
+        if "# Netscape HTTP Cookie File" not in _yt_cookies_env and "\t" not in _yt_cookies_env:
+            _decoded = base64.b64decode(_yt_cookies_env).decode("utf-8", errors="ignore")
+            if _decoded:
+                _yt_cookies_env = _decoded
+        YOUTUBE_COOKIES_FILE.write_text(_yt_cookies_env, encoding="utf-8")
+    except Exception:
+        pass
 
 # Maximum file size to send via Telegram Bot API (50 MB limit for standard bot)
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB

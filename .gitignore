@@ -6,3 +6,4 @@ __pycache__/
 .DS_Store
 test_inspect/
 cookies.txt
+youtube_cookies.txt

@@ -14,7 +14,7 @@ import aiohttp
 import speech_recognition as sr
 import yt_dlp
 
-from config import DOWNLOAD_DIR, GROQ_API_KEY, GEMINI_API_KEY
+from config import DOWNLOAD_DIR, GROQ_API_KEY, GEMINI_API_KEY, YOUTUBE_COOKIES_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -31,20 +31,29 @@ def has_auto_ai_transcriber() -> bool:
 
 
 def _fetch_youtube_subtitles_sync(url: str) -> Optional[str]:
-    """YouTube Shorts videolaridan tayyor subtitr/avto-subtitrlarni oladi."""
+    """YouTube videolaridan tayyor subtitr/avto-subtitrlarni oladi."""
     t0 = time.monotonic()
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "extractor_args": {"youtube": {"player_client": ["android_vr"]}},
-        "socket_timeout": 15,
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as e:
-        logger.warning(f"YouTube subtitle extract failed: {e}")
+    info = None
+    for client in (["android"], ["android_vr"], None):
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "socket_timeout": 15,
+        }
+        if client is not None:
+            ydl_opts["extractor_args"] = {"youtube": {"player_client": client}}
+        if YOUTUBE_COOKIES_FILE.exists() and YOUTUBE_COOKIES_FILE.stat().st_size > 0:
+            ydl_opts["cookiefile"] = str(YOUTUBE_COOKIES_FILE)
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and (info.get("subtitles") or info.get("automatic_captions")):
+                break
+        except Exception as e:
+            logger.warning(f"YouTube subtitle extract ({client}) failed: {e}")
+
+    if not info:
         return None
 
     manual_subs = info.get("subtitles") or {}
