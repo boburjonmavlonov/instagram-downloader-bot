@@ -1,5 +1,6 @@
 import base64
 import os
+import shutil
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -29,6 +30,23 @@ DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 # Cookies files
 COOKIES_FILE = BASE_DIR / "cookies.txt"
 YOUTUBE_COOKIES_FILE = BASE_DIR / "youtube_cookies.txt"
+
+# Render Docker Secret Files (/etc/secrets/...) dan yoziladigan faylga nusxalash
+for _secret_name in ("youtube_cookies.txt", "youtube.com_cookies.txt"):
+    _secret_path = Path("/etc/secrets") / _secret_name
+    if _secret_path.exists() and _secret_path.stat().st_size > 0:
+        try:
+            shutil.copyfile(_secret_path, YOUTUBE_COOKIES_FILE)
+            break
+        except Exception:
+            pass
+
+_ig_secret = Path("/etc/secrets/cookies.txt")
+if _ig_secret.exists() and _ig_secret.stat().st_size > 0:
+    try:
+        shutil.copyfile(_ig_secret, COOKIES_FILE)
+    except Exception:
+        pass
 
 # Ixtiyoriy: Render Environment Variable orqali YouTube cookies berilsa, faylga yozamiz
 _yt_cookies_env = os.getenv("YOUTUBE_COOKIES", "").strip()
