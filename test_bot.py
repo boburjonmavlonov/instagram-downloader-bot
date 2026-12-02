@@ -9,6 +9,7 @@ from downloader import (
     resolve_redirect_if_needed,
     DownloadResult,
 )
+from handlers import _all_videos_have_dimensions
 from video_utils import get_video_metadata, generate_thumbnail
 
 
@@ -90,7 +91,7 @@ class TestInstagramBot(unittest.TestCase):
         self.assertEqual(items[0]["height"], 1280)
 
     @patch("downloader.parth_dl.InstagramDownloader")
-    def test_get_direct_media_items_video_missing_dims_falls_back(self, mock_dl_cls):
+    def test_get_direct_media_items_video_missing_dims_skips_direct_send(self, mock_dl_cls):
         mock_dl = MagicMock()
         mock_dl.get_info.return_value = {
             "entries": [
@@ -104,7 +105,8 @@ class TestInstagramBot(unittest.TestCase):
         mock_dl_cls.return_value = mock_dl
 
         items = get_direct_media_items("https://www.instagram.com/reel/ABC123/")
-        self.assertEqual(items, [])
+        self.assertEqual(len(items), 1)
+        self.assertFalse(_all_videos_have_dimensions(items))
 
 
 if __name__ == "__main__":

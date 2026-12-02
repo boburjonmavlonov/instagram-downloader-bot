@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import uuid
 import shutil
 import logging
@@ -19,6 +20,11 @@ INSTAGRAM_REGEX = re.compile(
 
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.heic'}
+DEFAULT_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    'Accept': '*/*',
+    'Referer': 'https://www.instagram.com/',
+}
 
 
 def extract_instagram_url(text: str) -> Optional[str]:
@@ -75,10 +81,10 @@ def is_image_file(path: Path) -> bool:
 
 def get_direct_media_items(url: str) -> List[Dict[str, Any]]:
     """
-    Tezkor usul: faylni diskka yuklamasdan, to'g'ridan-to'g'ri Instagram CDN
-    havolalari va o'lchamlarini oladi. Telegram serveri bu URL'larni
-    o'zi to'g'ridan-to'g'ri yuklab oladi (1-2 soniyada).
+    Tezkor usul: bir marta get_info chaqirib, Instagram CDN havolalari
+    va media o'lchamlarini oladi.
     """
+    t0 = time.monotonic()
     resolved_url = resolve_redirect_if_needed(url)
     dl = parth_dl.InstagramDownloader(quiet=True, rate_limit=False)
     info = dl.get_info(resolved_url)
@@ -97,11 +103,6 @@ def get_direct_media_items(url: str) -> List[Dict[str, Any]]:
         width = fmt.get('width')
         height = fmt.get('height')
 
-        # Video uchun aniq o'lcham bo'lmasa, Telegram buzib ko'rsatmasligi uchun
-        # direct URL o'rniga lokal yuklash + ffprobe ishlatamiz
-        if kind == 'video' and (not width or not height):
-            return []
-
         items.append({
             'kind': kind,
             'url': fmt['url'],
@@ -109,28 +110,49 @@ def get_direct_media_items(url: str) -> List[Dict[str, Any]]:
             'height': int(height) if height else None,
         })
 
+    logger.info(f"get_direct_media_items ({len(items)} ta) {time.monotonic() - t0:.2f}s da tugadi")
     return items
 
 
-def download_with_parth_dl(url: str, target_dir: Path) -> List[Path]:
-    """1-bosqich: parth_dl orqali lokal diskka yuklash."""
-    dl = parth_dl.InstagramDownloader(quiet=True, rate_limit=False)
-    result = dl.download(url, output_path=str(target_dir), quality='best')
-    files = []
-    if isinstance(result, (list, tuple)):
-        for item in result:
-            p = Path(item)
-            if p.exists() and p.is_file():
-                files.append(p)
-    elif result:
-        p = Path(result)
-        if p.exists() and p.is_file():
-            files.append(p)
-    return files
+def download_from_direct_items(items: List[Dict[str, Any]]) -> DownloadResult:
+    """
+    Allaqachon olingan CDN URL'larni get_info ni qayta chaqirmasdan
+    to'g'ridan-to'g'ri diskka yuklaydi.
+    """
+    t0 = time.monotonic()
+    session_id = f"ig_{uuid.uuid4().hex[:10]}"
+    target_dir = DOWNLOAD_DIR / session_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    files: List[Path] = []
+    try:
+        for idx, item in enumerate(items[:10], start=1):
+            ext = ".mp4" if item["kind"] == "video" else ".jpg"
+            out_path = target_dir / f"media_{idx:02d}{ext}"
+            req = urllib.request.Request(item["url"], headers=DEFAULT_HEADERS)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                with open(out_path, "wb") as f:
+                    shutil.copyfileobj(resp, f, length=65536)
+
+            if out_path.exists() and out_path.stat().st_size > 0:
+                if out_path.stat().st_size <= MAX_FILE_SIZE_BYTES:
+                    files.append(out_path)
+                else:
+                    logger.warning(f"Fayl hajmi 50MB dan katta: {out_path.name}")
+    except Exception as e:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise e
+
+    if not files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise ValueError("Yuklangan media hajmi limitdan oshdi yoki bo'sh.")
+
+    logger.info(f"download_from_direct_items ({len(files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
+    return DownloadResult(folder_path=target_dir, files=files)
 
 
 def download_with_yt_dlp(url: str, target_dir: Path) -> List[Path]:
-    """2-bosqich: yt_dlp orqali zaxira usulida yuklash."""
+    """Zaxira usul: yt_dlp orqali yuklash."""
     out_tmpl = str(target_dir / '%(id)s_%(autonumber)02d.%(ext)s')
     ydl_opts = {
         'outtmpl': out_tmpl,
@@ -138,8 +160,8 @@ def download_with_yt_dlp(url: str, target_dir: Path) -> List[Path]:
         'no_warnings': True,
         'noplaylist': False,
         'format': 'best',
-        'socket_timeout': 30,
-        'retries': 3,
+        'socket_timeout': 15,
+        'retries': 1,
         'http_headers': {
             'User-Agent': (
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -162,58 +184,29 @@ def download_with_yt_dlp(url: str, target_dir: Path) -> List[Path]:
     return downloaded
 
 
-def download_instagram_media(url: str) -> DownloadResult:
-    """
-    Instagram havolasidan video yoki rasmlarni diskka yuklab oladi.
-    Ikki bosqichli mexanizm:
-    1. parth_dl
-    2. yt_dlp
-    """
+def download_instagram_media_fallback(url: str) -> DownloadResult:
+    """Faqat direct extract ishlamagan holatlarda yt_dlp zaxira usulini ishga tushiradi."""
+    t0 = time.monotonic()
     resolved_url = resolve_redirect_if_needed(url)
     session_id = f"ig_{uuid.uuid4().hex[:10]}"
     target_dir = DOWNLOAD_DIR / session_id
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    files = []
-    caption = None
-
-    # 1-urinish: parth_dl
+    files: List[Path] = []
     try:
-        logger.info(f"parth_dl bilan yuklanmoqda: {resolved_url}")
-        files = download_with_parth_dl(resolved_url, target_dir)
-        if files:
-            logger.info(f"parth_dl orqali {len(files)} ta fayl yuklandi")
+        logger.info(f"yt_dlp zaxira usuli bilan yuklanmoqda: {resolved_url}")
+        files = download_with_yt_dlp(resolved_url, target_dir)
     except Exception as e:
-        logger.warning(f"parth_dl xatosi: {e}")
-
-    # Agar 1-urinish bo'sh bo'lsa yoki xato bersa, 2-urinish: yt_dlp
-    if not files:
-        try:
-            logger.info(f"yt_dlp zaxira usuli bilan yuklanmoqda: {resolved_url}")
-            files = download_with_yt_dlp(resolved_url, target_dir)
-            if files:
-                logger.info(f"yt_dlp orqali {len(files)} ta fayl yuklandi")
-        except Exception as e:
-            logger.error(f"yt_dlp xatosi: {e}")
-
-    if not files and target_dir.exists():
-        for f in target_dir.iterdir():
-            if f.is_file() and (is_video_file(f) or is_image_file(f)):
-                files.append(f)
+        logger.error(f"yt_dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
 
     if not files:
         shutil.rmtree(target_dir, ignore_errors=True)
-        raise RuntimeError("Instagram postini yuklab bo'lmadi. Post yopiq (private) bo'lishi yoki havola yaroqsiz.")
+        raise RuntimeError("Instagram postini yuklab bo'lmadi. Post yopiq (private) bo'lishi yoki cheklov qo'yilgan.")
 
-    valid_files = []
-    for f in files:
-        if f.stat().st_size <= MAX_FILE_SIZE_BYTES:
-            valid_files.append(f)
-        else:
-            logger.warning(f"Fayl hajmi 50MB dan katta: {f.name} ({f.stat().st_size} bytes)")
-
+    valid_files = [f for f in files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
     if not valid_files:
         shutil.rmtree(target_dir, ignore_errors=True)
         raise ValueError("Yuklangan media hajmi Telegram limitidan (50 MB) oshib ketdi.")
 
-    return DownloadResult(folder_path=target_dir, files=valid_files, caption=caption)
+    logger.info(f"yt_dlp orqali {len(valid_files)} ta fayl {time.monotonic() - t0:.2f}s da yuklandi")
+    return DownloadResult(folder_path=target_dir, files=valid_files)

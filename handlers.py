@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import List, Dict, Any
 from aiogram import Router, F
@@ -10,9 +11,9 @@ from aiogram.enums import ChatType
 from downloader import (
     extract_instagram_url,
     get_direct_media_items,
-    download_instagram_media,
+    download_from_direct_items,
+    download_instagram_media_fallback,
     is_video_file,
-    is_image_file,
     DownloadResult,
 )
 from video_utils import get_video_metadata, generate_thumbnail
@@ -67,15 +68,22 @@ async def auto_delete_message(msg: Message, delay: int = ERROR_MESSAGE_TTL):
         pass
 
 
+def _all_videos_have_dimensions(items: List[Dict[str, Any]]) -> bool:
+    for item in items:
+        if item["kind"] == "video" and (not item.get("width") or not item.get("height")):
+            return False
+    return True
+
+
 async def _send_direct_items(message: Message, items: List[Dict[str, Any]], caption_text: str) -> bool:
-    """To'g'ridan-to'g'ri CDN havola orqali Telegram serveriga jo'natishga urinadi."""
-    if not items:
+    """To'g'ridan-to'g'ri CDN havola orqali Telegram serveriga jo'natishga urinadi (20s timeout)."""
+    if not items or not _all_videos_have_dimensions(items):
         return False
 
     if len(items) == 1:
         item = items[0]
         if item["kind"] == "video":
-            await message.reply_video(
+            coro = message.reply_video(
                 video=item["url"],
                 caption=caption_text,
                 width=item.get("width"),
@@ -84,11 +92,12 @@ async def _send_direct_items(message: Message, items: List[Dict[str, Any]], capt
                 reply_to_message_id=message.message_id,
             )
         else:
-            await message.reply_photo(
+            coro = message.reply_photo(
                 photo=item["url"],
                 caption=caption_text,
                 reply_to_message_id=message.message_id,
             )
+        await asyncio.wait_for(coro, timeout=20)
         return True
 
     media_list = []
@@ -107,9 +116,12 @@ async def _send_direct_items(message: Message, items: List[Dict[str, Any]], capt
         else:
             media_list.append(InputMediaPhoto(media=item["url"], caption=cap))
 
-    await message.reply_media_group(
-        media=media_list,
-        reply_to_message_id=message.message_id,
+    await asyncio.wait_for(
+        message.reply_media_group(
+            media=media_list,
+            reply_to_message_id=message.message_id,
+        ),
+        timeout=25,
     )
     return True
 
@@ -129,42 +141,42 @@ async def handle_instagram_message(message: Message):
     if not url:
         return
 
+    t_start = time.monotonic()
     caption_text = "@qadimiy_ozbek_bot yordamida yuklab olindi. Bot guruh xabarlarini o'qimaydi"
 
-    # Status xabari va tezkor direct-URL qidiruvini parallel boshlaymiz
-    async def _safe_direct_extract():
-        try:
-            return await asyncio.to_thread(get_direct_media_items, url)
-        except Exception as e:
-            logger.warning(f"Direct extract failed ({url}): {e}")
-            return []
+    # Darhol foydalanuvchiga javob qaytaramiz
+    status_msg = await message.reply("⏳ <b>Instagram media yuklanmoqda...</b>", parse_mode="HTML")
+    asyncio.create_task(message.bot.send_chat_action(chat_id=message.chat.id, action="upload_video"))
 
-    status_msg, direct_items, _ = await asyncio.gather(
-        message.reply("⏳ <b>Instagram media yuklanmoqda...</b>", parse_mode="HTML"),
-        _safe_direct_extract(),
-        message.bot.send_chat_action(chat_id=message.chat.id, action="upload_video"),
-    )
+    direct_items: List[Dict[str, Any]] = []
+    try:
+        direct_items = await asyncio.wait_for(
+            asyncio.to_thread(get_direct_media_items, url),
+            timeout=25,
+        )
+    except Exception as e:
+        logger.warning(f"Direct extract failed ({url}) in {time.monotonic() - t_start:.2f}s: {e}")
 
-    sent_directly = False
+    # 1-urinish: To'g'ridan-to'g'ri CDN URL orqali yuborish (eng tezkor)
     if direct_items:
         try:
-            sent_directly = await _send_direct_items(message, direct_items, caption_text)
-            if sent_directly:
-                logger.info(f"Tezkor URL orqali yuborildi ({len(direct_items)} ta): {url}")
+            if await _send_direct_items(message, direct_items, caption_text):
+                logger.info(f"Tezkor URL orqali {time.monotonic() - t_start:.2f}s da yuborildi: {url}")
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+                return
         except Exception as e:
-            logger.info(f"Direct URL orqali yuborish o'xshamadi, lokal yuklashga o'tilmoqda: {e}")
+            logger.info(f"Direct URL orqali yuborish o'xshamadi ({time.monotonic() - t_start:.2f}s): {e}")
 
-    if sent_directly:
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-        return
-
-    # Zaxira usul: faylni diskka yuklab, ffprobe + thumbnail bilan jo'natish
+    # 2-urinish: Lokal diskka yuklab yuborish (get_info qayta chaqirilmaydi!)
     result: DownloadResult = None
     try:
-        result = await asyncio.to_thread(download_instagram_media, url)
+        if direct_items:
+            result = await asyncio.to_thread(download_from_direct_items, direct_items)
+        else:
+            result = await asyncio.to_thread(download_instagram_media_fallback, url)
 
         files = result.files
         if not files:
@@ -195,7 +207,6 @@ async def handle_instagram_message(message: Message):
                     reply_to_message_id=message.message_id,
                 )
         else:
-            # Karusel (bir nechta fayl)
             video_indices = [i for i, f in enumerate(files[:10]) if is_video_file(f)]
             prep_tasks = [asyncio.to_thread(_prepare_video_payload, files[i]) for i in video_indices]
             prep_results = await asyncio.gather(*prep_tasks) if prep_tasks else []
@@ -228,13 +239,14 @@ async def handle_instagram_message(message: Message):
                 reply_to_message_id=message.message_id,
             )
 
+        logger.info(f"Lokal yuklash orqali {time.monotonic() - t_start:.2f}s da yuborildi: {url}")
         try:
             await status_msg.delete()
         except Exception:
             pass
 
     except Exception as e:
-        logger.error(f"Xatolik yuz berdi ({url}): {e}")
+        logger.error(f"Xatolik yuz berdi ({url}) [{time.monotonic() - t_start:.2f}s]: {e}")
         error_text = (
             "❌ <b>Yuklab bo'lmadi!</b>\n\n"
             "Sabab: Post yopiq (private) profil bo'lishi yoki Instagram tomonidan cheklov qo'yilgan bo'lishi mumkin."
