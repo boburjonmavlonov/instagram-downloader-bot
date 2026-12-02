@@ -7,6 +7,7 @@ from downloader import (
     _select_youtube_format,
     extract_instagram_url,
     extract_media_url,
+    extract_youtube_video_id,
     get_direct_media_items,
     is_audio_file,
     is_image_file,
@@ -174,6 +175,11 @@ class TestMediaDownloaderBot(unittest.TestCase):
         _cache_video_source(1001, 55, "tiktok", "https://vm.tiktok.com/ZM6abc123")
         cached = _get_cached_video_source(1001, 55)
         self.assertEqual(cached, {"platform": "tiktok", "url": "https://vm.tiktok.com/ZM6abc123"})
+
+    def test_extract_youtube_video_id(self):
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/shorts/abc_123-XYZ"), "abc_123-XYZ")
+        self.assertEqual(extract_youtube_video_id("https://youtu.be/jNQXAC9IVRw"), "jNQXAC9IVRw")
 
 
 if __name__ == "__main__":

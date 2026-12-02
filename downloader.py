@@ -472,6 +472,102 @@ def _download_youtube_audio_pytubefix(url: str, target_dir: Path) -> Tuple[List[
     return [], None, None, None
 
 
+PIPED_INSTANCES = [
+    "https://api.piped.private.coffee",
+]
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path.rstrip("/")
+    if "youtu.be" in parsed.netloc.lower():
+        return path.lstrip("/").split("/")[0] or None
+    if path.startswith("/shorts/") or path.startswith("/live/"):
+        parts = path.split("/")
+        return parts[2] if len(parts) > 2 else None
+    if path == "/watch":
+        qs = urllib.parse.parse_qs(parsed.query)
+        return (qs.get("v") or [""])[0] or None
+    return None
+
+
+def _download_youtube_via_piped(
+    url: str,
+    target_dir: Path,
+    audio_only: bool = False,
+) -> Tuple[List[Path], Optional[str], Optional[str], Optional[int]]:
+    """
+    Render IP'si YouTube tomonidan bloklanganda ochiq Piped proxy serverlari orqali
+    video yoki MP3 audio yuklaydi.
+    """
+    vid = extract_youtube_video_id(url)
+    if not vid:
+        return [], None, None, None
+
+    for base in PIPED_INSTANCES:
+        try:
+            req = urllib.request.Request(f"{base}/streams/{vid}", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                data = json.loads(r.read().decode("utf-8"))
+
+            title = data.get("title")
+            uploader = data.get("uploader")
+            duration = int(data["duration"]) if data.get("duration") else None
+
+            if audio_only:
+                audio_streams = [
+                    a for a in (data.get("audioStreams") or [])
+                    if a.get("url") and (not a.get("contentLength") or int(a["contentLength"]) <= MAX_FILE_SIZE_BYTES)
+                ]
+                audio_streams.sort(key=lambda a: a.get("bitrate") or 0, reverse=True)
+                if audio_streams:
+                    raw_path = target_dir / "piped_audio.m4a"
+                    _download_url_to_file(audio_streams[0]["url"], raw_path, headers={"User-Agent": "Mozilla/5.0"})
+                    mp3_path = target_dir / "piped_audio.mp3"
+                    res = subprocess.run(
+                        ["ffmpeg", "-y", "-i", str(raw_path), "-vn", "-ab", "192k", str(mp3_path)],
+                        capture_output=True,
+                        timeout=45,
+                    )
+                    if res.returncode == 0 and mp3_path.exists() and mp3_path.stat().st_size > 0:
+                        return [mp3_path], title, uploader, duration
+
+            # Video (yoki audioStreams bo'lmagan holatda combined MP4 dan MP3 ajratish)
+            video_streams = [
+                v for v in (data.get("videoStreams") or [])
+                if v.get("url")
+                and not v.get("videoOnly")
+                and v.get("format") in ("MPEG_4", "MP4")
+                and "LBRY" not in (v.get("quality") or "").upper()
+                and "HLS" not in (v.get("quality") or "").upper()
+                and (not v.get("contentLength") or int(v["contentLength"]) <= MAX_FILE_SIZE_BYTES)
+            ]
+            # Sifat bo'yicha saralash (720p > 480p > 360p)
+            video_streams.sort(
+                key=lambda v: int(re.sub(r"\D", "", v.get("quality") or "0") or 0),
+                reverse=True,
+            )
+
+            if video_streams:
+                mp4_path = target_dir / "piped_video.mp4"
+                _download_url_to_file(video_streams[0]["url"], mp4_path, headers={"User-Agent": "Mozilla/5.0"})
+                if mp4_path.exists() and mp4_path.stat().st_size > 0:
+                    if not audio_only:
+                        return [mp4_path], title, uploader, duration
+                    mp3_path = target_dir / "piped_audio.mp3"
+                    res = subprocess.run(
+                        ["ffmpeg", "-y", "-i", str(mp4_path), "-vn", "-ab", "192k", str(mp3_path)],
+                        capture_output=True,
+                        timeout=45,
+                    )
+                    if res.returncode == 0 and mp3_path.exists() and mp3_path.stat().st_size > 0:
+                        return [mp3_path], title, uploader, duration
+        except Exception as e:
+            logger.warning(f"Piped fallback ({base}) failed for {vid}: {e}")
+
+    return [], None, None, None
+
+
 def download_youtube_video(url: str) -> DownloadResult:
     """YouTube video / Shorts ni MP4 formatda yuklaydi (ko'p clientli yt-dlp + pytubefix)."""
     t0 = time.monotonic()
@@ -521,6 +617,9 @@ def download_youtube_video(url: str) -> DownloadResult:
 
     if not files:
         files = _download_youtube_video_pytubefix(url, target_dir)
+
+    if not files:
+        files, _, _, _ = _download_youtube_via_piped(url, target_dir, audio_only=False)
 
     if not files:
         shutil.rmtree(target_dir, ignore_errors=True)
@@ -592,6 +691,9 @@ def download_youtube_audio(url: str) -> DownloadResult:
 
     if not audio_files:
         audio_files, title, performer, duration = _download_youtube_audio_pytubefix(url, target_dir)
+
+    if not audio_files:
+        audio_files, title, performer, duration = _download_youtube_via_piped(url, target_dir, audio_only=True)
 
     if not audio_files:
         shutil.rmtree(target_dir, ignore_errors=True)
