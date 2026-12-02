@@ -7,3 +7,4 @@ __pycache__/
 test_inspect/
 cookies.txt
 youtube_cookies.txt
+stats.json

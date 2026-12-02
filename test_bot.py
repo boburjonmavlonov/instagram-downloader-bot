@@ -18,6 +18,7 @@ from handlers import (
     _cache_video_source,
     _get_cached_video_source,
 )
+from stats import BotStats
 
 
 class TestMediaDownloaderBot(unittest.TestCase):
@@ -180,6 +181,27 @@ class TestMediaDownloaderBot(unittest.TestCase):
         self.assertEqual(extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ")
         self.assertEqual(extract_youtube_video_id("https://www.youtube.com/shorts/abc_123-XYZ"), "abc_123-XYZ")
         self.assertEqual(extract_youtube_video_id("https://youtu.be/jNQXAC9IVRw"), "jNQXAC9IVRw")
+
+    def test_stats_tracker(self):
+        tmp_stats = Path("./downloads/test_stats.json")
+        if tmp_stats.exists():
+            tmp_stats.unlink()
+        st = BotStats(stats_path=tmp_stats)
+        st.record_media("instagram", user_id=10, chat_id=-100, success=True, elapsed_sec=1.5)
+        st.record_media("tiktok", user_id=10, chat_id=-200, success=False, elapsed_sec=3.0, error_msg="private")
+        st.record_script(user_id=20, chat_id=-100, success=True, elapsed_sec=2.1)
+
+        snap = st.snapshot()
+        self.assertEqual(snap["total_requests"], 2)
+        self.assertEqual(snap["success_count"], 1)
+        self.assertEqual(snap["error_count"], 1)
+        self.assertEqual(snap["scripts_count"], 1)
+        self.assertEqual(snap["unique_users"], 2)
+        self.assertEqual(snap["unique_chats"], 2)
+        self.assertEqual(snap["platforms"]["instagram"], 1)
+        self.assertEqual(snap["platforms"]["tiktok"], 1)
+        if tmp_stats.exists():
+            tmp_stats.unlink()
 
 
 if __name__ == "__main__":

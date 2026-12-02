@@ -21,7 +21,8 @@ from aiogram.types import (
     Message,
 )
 
-from config import AUTO_SCRIPT, DOWNLOAD_DIR, ERROR_MESSAGE_TTL, TG_GET_FILE_LIMIT
+from config import ADMIN_ID, AUTO_SCRIPT, DOWNLOAD_DIR, ERROR_MESSAGE_TTL, TG_GET_FILE_LIMIT
+from stats import stats_tracker
 from downloader import (
     DownloadResult,
     download_facebook_media,
@@ -150,6 +151,38 @@ async def cmd_help(message: Message):
         "2. <b>Video skripti (matni):</b>\n"
         "Har bir yuborilgan video ostida <b>📝 Skript (Matn)</b> tugmasi bo'ladi. "
         "Yoki istalgan videoga <code>/script</code> deb reply qiling."
+    )
+    await message.reply(text, parse_mode="HTML")
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if ADMIN_ID and message.from_user and message.from_user.id != ADMIN_ID:
+        await message.reply("⛔ Bu buyruq faqat bot egasi uchun.")
+        return
+
+    s = stats_tracker.snapshot()
+    p = s["platforms"]
+    recent_lines = []
+    for ev in s["recent_events"][:5]:
+        recent_lines.append(f"• {ev['time']} | <b>{ev['platform']}</b> — {ev['status']} ({ev['elapsed']}s)")
+    recent_block = "\n".join(recent_lines) if recent_lines else "Hozircha so'rovlar yo'q."
+
+    text = (
+        "📊 <b>Bot statistikasi</b>\n\n"
+        f"⏱ <b>Ishlash vaqti:</b> {s['uptime']}\n"
+        f"👥 <b>Foydalanuvchilar:</b> {s['unique_users']} ta\n"
+        f"💬 <b>Chat/Guruhlar:</b> {s['unique_chats']} ta\n\n"
+        f"📥 <b>Jami so'rovlar:</b> {s['total_requests']} "
+        f"(✅ {s['success_count']} | ❌ {s['error_count']})\n"
+        f"📝 <b>Skriptlar:</b> {s['scripts_count']} ta\n\n"
+        "<b>Platformalar bo'yicha:</b>\n"
+        f"• Instagram: {p['instagram']}\n"
+        f"• TikTok: {p['tiktok']}\n"
+        f"• Facebook: {p['facebook']}\n"
+        f"• YouTube Video: {p['youtube_video']}\n"
+        f"• YouTube Audio: {p['youtube_audio']}\n\n"
+        f"<b>Oxirgi amallar:</b>\n{recent_block}"
     )
     await message.reply(text, parse_mode="HTML")
 
@@ -477,6 +510,13 @@ async def handle_youtube_format_callback(callback: CallbackQuery):
             _cache_video_source(sent_video_msg.chat.id, sent_video_msg.message_id, "youtube", url)
 
         logger.info(f"YouTube {choice} {time.monotonic() - t_start:.2f}s da yuborildi: {url}")
+        stats_tracker.record_media(
+            platform_key="youtube_audio" if choice == "audio" else "youtube_video",
+            user_id=callback.from_user.id if callback.from_user else None,
+            chat_id=prompt_msg.chat.id,
+            success=True,
+            elapsed_sec=time.monotonic() - t_start,
+        )
         try:
             await prompt_msg.delete()
         except Exception:
@@ -484,6 +524,14 @@ async def handle_youtube_format_callback(callback: CallbackQuery):
 
     except Exception as e:
         logger.error(f"YouTube {choice} xatosi ({url}): {e}")
+        stats_tracker.record_media(
+            platform_key="youtube_audio" if choice == "audio" else "youtube_video",
+            user_id=callback.from_user.id if callback.from_user else None,
+            chat_id=prompt_msg.chat.id,
+            success=False,
+            elapsed_sec=time.monotonic() - t_start,
+            error_msg=str(e),
+        )
         try:
             await prompt_msg.edit_text(
                 f"❌ <b>YouTube {label} yuklab bo'lmadi!</b>\n\nSabab: {html.escape(str(e))}",
@@ -526,9 +574,16 @@ async def handle_script_callback(callback: CallbackQuery):
         parse_mode="HTML",
     )
 
+    t_script = time.monotonic()
     try:
         transcript = await _run_transcription_for_message(callback.bot, video_msg, lang=lang)
         await _send_transcript_reply(video_msg, transcript)
+        stats_tracker.record_script(
+            user_id=callback.from_user.id if callback.from_user else None,
+            chat_id=video_msg.chat.id,
+            success=True,
+            elapsed_sec=time.monotonic() - t_script,
+        )
         try:
             await status.delete()
         except Exception:
@@ -596,6 +651,13 @@ async def handle_media_message(message: Message):
                     if sent_msg.video:
                         _cache_video_source(sent_msg.chat.id, sent_msg.message_id, platform, url)
                     logger.info(f"Tezkor URL orqali {time.monotonic() - t_start:.2f}s da yuborildi: {url}")
+                    stats_tracker.record_media(
+                        platform_key=platform,
+                        user_id=message.from_user.id if message.from_user else None,
+                        chat_id=message.chat.id,
+                        success=True,
+                        elapsed_sec=time.monotonic() - t_start,
+                    )
                     try:
                         await status_msg.delete()
                     except Exception:
@@ -684,6 +746,13 @@ async def handle_media_message(message: Message):
             )
 
         logger.info(f"{platform_name} {time.monotonic() - t_start:.2f}s da yuborildi: {url}")
+        stats_tracker.record_media(
+            platform_key=platform,
+            user_id=message.from_user.id if message.from_user else None,
+            chat_id=message.chat.id,
+            success=True,
+            elapsed_sec=time.monotonic() - t_start,
+        )
         try:
             await status_msg.delete()
         except Exception:
@@ -694,6 +763,14 @@ async def handle_media_message(message: Message):
 
     except Exception as e:
         logger.error(f"Xatolik yuz berdi ({platform}: {url}) [{time.monotonic() - t_start:.2f}s]: {e}")
+        stats_tracker.record_media(
+            platform_key=platform,
+            user_id=message.from_user.id if message.from_user else None,
+            chat_id=message.chat.id,
+            success=False,
+            elapsed_sec=time.monotonic() - t_start,
+            error_msg=str(e),
+        )
         error_text = (
             f"❌ <b>{platform_name} mediasini yuklab bo'lmadi!</b>\n\n"
             "Sabab: Post yopiq (private) bo'lishi, hajmi 50 MB dan katta bo'lishi yoki cheklov qo'yilgan."

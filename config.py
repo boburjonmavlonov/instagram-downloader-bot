@@ -15,6 +15,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 # Agar "true" bo'lsa, har bir video bilan skriptni ham avtomatik yuboradi (aks holda tugma orqali)
 AUTO_SCRIPT = os.getenv("AUTO_SCRIPT", "false").strip().lower() in ("1", "true", "yes")
 
+# Ixtiyoriy: /stats buyrug'ini faqat siz ko'rishingiz uchun Telegram ID ingiz
+_admin_id_raw = os.getenv("ADMIN_ID", "").strip()
+ADMIN_ID = int(_admin_id_raw) if _admin_id_raw.isdigit() else None
+
 # Base directory
 BASE_DIR = Path(__file__).resolve().parent
 
