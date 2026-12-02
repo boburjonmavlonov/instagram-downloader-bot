@@ -33,6 +33,11 @@ YOUTUBE_URL_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+FACEBOOK_URL_REGEX = re.compile(
+    r'(https?://(?:(?:www|m|web|l)\.)?(?:facebook\.com/(?:reel/[^\s/?#]+|watch(?:/live)?/?\?[^\s]+|share/(?:r|v|p)/[^\s/?#]+|[^/\s]+/videos/[^\s?#]+|video\.php\?[^\s]+|permalink\.php\?[^\s]+)|fb\.watch/[^\s/?#]+))',
+    re.IGNORECASE,
+)
+
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.heic'}
 AUDIO_EXTENSIONS = {'.mp3', '.m4a', '.ogg', '.opus', '.wav'}
@@ -99,6 +104,10 @@ def extract_media_url(text: str) -> Optional[Tuple[str, str]]:
         clean_yt = _normalize_youtube_url(yt_match.group(1))
         if clean_yt:
             return "youtube", clean_yt
+
+    fb_match = FACEBOOK_URL_REGEX.search(text)
+    if fb_match:
+        return "facebook", fb_match.group(1).rstrip('/')
 
     return None
 
@@ -628,4 +637,83 @@ def download_instagram_media_fallback(url: str) -> DownloadResult:
         raise ValueError("Yuklangan media hajmi Telegram limitidan (50 MB) oshib ketdi.")
 
     logger.info(f"yt_dlp orqali {len(valid_files)} ta fayl {time.monotonic() - t0:.2f}s da yuklandi")
+    return DownloadResult(folder_path=target_dir, files=valid_files)
+
+
+def _resolve_facebook_url(url: str) -> str:
+    """fb.watch yoki facebook.com/share/... havolalarini haqiqiy video URL ga yo'naltiradi."""
+    if 'fb.watch' in url.lower() or '/share/' in url.lower():
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    'User-Agent': (
+                        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                        'AppleWebKit/537.36 (KHTML, like Gecko) '
+                        'Chrome/125.0.0.0 Safari/537.36'
+                    ),
+                    'Accept': 'text/html,application/xhtml+xml',
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                final_url = resp.geturl()
+                if final_url and 'facebook.com' in final_url and '/login' not in final_url:
+                    return final_url
+        except Exception as e:
+            logger.warning(f"Facebook redirect resolving failed for {url}: {e}")
+    return url
+
+
+def download_facebook_media(url: str) -> DownloadResult:
+    """Facebook video va Reels larni yuklaydi."""
+    t0 = time.monotonic()
+    resolved_url = _resolve_facebook_url(url)
+    session_id = f"fb_{uuid.uuid4().hex[:10]}"
+    target_dir = DOWNLOAD_DIR / session_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    ydl_opts: Dict[str, Any] = {
+        'outtmpl': str(target_dir / '%(id)s_%(autonumber)02d.%(ext)s'),
+        'quiet': True,
+        'no_warnings': True,
+        'noprogress': True,
+        'noplaylist': True,
+        'merge_output_format': 'mp4',
+        'socket_timeout': 15,
+        'retries': 1,
+        'http_headers': {
+            'User-Agent': (
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                'AppleWebKit/537.36 (KHTML, like Gecko) '
+                'Chrome/125.0.0.0 Safari/537.36'
+            ),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+        },
+    }
+
+    files: List[Path] = []
+    last_err: Optional[Exception] = None
+    try:
+        with yt_dlp.YoutubeDL({**ydl_opts, 'skip_download': True}) as ydl_probe:
+            info = ydl_probe.extract_info(resolved_url, download=False)
+            ydl_opts['format'] = _select_youtube_format(info) if info else 'best[ext=mp4]/best'
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([resolved_url])
+        files = [f for f in sorted(target_dir.iterdir()) if f.is_file() and (is_video_file(f) or is_image_file(f))]
+    except Exception as e:
+        last_err = e
+        logger.error(f"Facebook yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
+
+    if not files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        msg = str(last_err).replace("ERROR: ", "").strip()[:180] if last_err else "Facebook videosini yuklab bo'lmadi."
+        raise RuntimeError(msg)
+
+    valid_files = [f for f in files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
+    if not valid_files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise ValueError("Yuklangan Facebook video hajmi 50 MB dan oshib ketdi.")
+
+    logger.info(f"Facebook ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
     return DownloadResult(folder_path=target_dir, files=valid_files)

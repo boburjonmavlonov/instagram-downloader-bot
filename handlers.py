@@ -24,6 +24,7 @@ from aiogram.types import (
 from config import AUTO_SCRIPT, DOWNLOAD_DIR, ERROR_MESSAGE_TTL, TG_GET_FILE_LIMIT
 from downloader import (
     DownloadResult,
+    download_facebook_media,
     download_from_direct_items,
     download_instagram_media_fallback,
     download_tiktok_media,
@@ -50,6 +51,7 @@ PLATFORM_NAMES = {
     "instagram": "Instagram",
     "tiktok": "TikTok",
     "youtube": "YouTube",
+    "facebook": "Facebook",
 }
 
 # So'nggi yuborilgan videolar va YouTube tanlov xabarlari manbasini saqlash
@@ -121,8 +123,8 @@ async def cmd_start(message: Message):
     if message.chat.type == ChatType.PRIVATE:
         text = (
             "👋 <b>Assalomu alaykum!</b>\n\n"
-            "Men <b>Instagram</b>, <b>TikTok</b> va <b>YouTube</b>'dan video/audio yuklab beruvchi botman.\n\n"
-            "🔹 <b>Instagram / TikTok</b> link tashlansa — darhol video/rasm yuboraman.\n"
+            "Men <b>Instagram</b>, <b>TikTok</b>, <b>Facebook</b> va <b>YouTube</b>'dan video/audio yuklab beruvchi botman.\n\n"
+            "🔹 <b>Instagram / TikTok / Facebook</b> link tashlansa — darhol video/rasm yuboraman.\n"
             "🔹 <b>YouTube</b> link tashlansa — Video (MP4), Audio (MP3) yoki Skript tanlash imkonini beraman.\n"
             "🔹 Shuningdek, istalgan videoga <code>/script</code> deb reply qilsangiz, undagi nutq matnini chiqarib beraman!\n\n"
             "⚠️ <b>Guruhda ishlashi uchun:</b>\n"
@@ -131,7 +133,7 @@ async def cmd_start(message: Message):
     else:
         text = (
             "🤖 <b>Media Downloader Bot guruhda faol!</b>\n\n"
-            "Guruhga Instagram, TikTok yoki YouTube havolasi tashlansa, reply qilib yuklab beraman."
+            "Guruhga Instagram, TikTok, Facebook yoki YouTube havolasi tashlansa, reply qilib yuklab beraman."
         )
     await message.reply(text, parse_mode="HTML")
 
@@ -143,6 +145,7 @@ async def cmd_help(message: Message):
         "1. <b>Qo'llab-quvvatlanadigan saytlar:</b>\n"
         "• Instagram (Reels, Post, Karusel)\n"
         "• TikTok (watermarksiz video va rasm karusellar)\n"
+        "• Facebook (Video, Reels, fb.watch)\n"
         "• YouTube va YouTube Shorts (Video MP4, Audio MP3 yoki Skript)\n\n"
         "2. <b>Video skripti (matni):</b>\n"
         "Har bir yuborilgan video ostida <b>📝 Skript (Matn)</b> tugmasi bo'ladi. "
@@ -277,6 +280,8 @@ async def _obtain_video_file_for_transcript(
         url = cached_source["url"]
         if platform == "tiktok":
             res = await asyncio.to_thread(download_tiktok_media, url)
+        elif platform == "facebook":
+            res = await asyncio.to_thread(download_facebook_media, url)
         elif platform == "youtube":
             res = await asyncio.to_thread(download_youtube_video, url)
         else:
@@ -601,11 +606,13 @@ async def handle_media_message(message: Message):
             except Exception as e:
                 logger.info(f"Direct URL orqali yuborish o'xshamadi ({time.monotonic() - t_start:.2f}s): {e}")
 
-    # Lokal yuklash (Instagram zaxira, TikTok)
+    # Lokal yuklash (Instagram zaxira, TikTok, Facebook)
     result: DownloadResult = None
     try:
         if platform == "tiktok":
             result = await asyncio.to_thread(download_tiktok_media, url)
+        elif platform == "facebook":
+            result = await asyncio.to_thread(download_facebook_media, url)
         elif direct_items:
             result = await asyncio.to_thread(download_from_direct_items, direct_items)
         else:

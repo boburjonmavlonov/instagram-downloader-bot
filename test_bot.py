@@ -70,6 +70,24 @@ class TestMediaDownloaderBot(unittest.TestCase):
             ("youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
         )
 
+    def test_extract_facebook_variants(self):
+        self.assertEqual(
+            extract_media_url("Qarang: https://www.facebook.com/reel/1195289147628387"),
+            ("facebook", "https://www.facebook.com/reel/1195289147628387"),
+        )
+        self.assertEqual(
+            extract_media_url("https://www.facebook.com/watch?v=1234567890"),
+            ("facebook", "https://www.facebook.com/watch?v=1234567890"),
+        )
+        self.assertEqual(
+            extract_media_url("https://www.facebook.com/share/r/1A2b3C4d5E/"),
+            ("facebook", "https://www.facebook.com/share/r/1A2b3C4d5E"),
+        )
+        self.assertEqual(
+            extract_media_url("https://fb.watch/abcdef123/"),
+            ("facebook", "https://fb.watch/abcdef123"),
+        )
+
     def test_select_youtube_format_respects_50mb_limit(self):
         fake_info = {
             "formats": [
