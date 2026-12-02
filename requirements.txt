@@ -1,0 +1,6 @@
+aiogram>=3.22.0
+yt-dlp>=2025.10.14
+parth-dl>=1.2.1
+python-dotenv>=1.2.1
+aiofiles>=24.1.0
+aiohttp>=3.12.0

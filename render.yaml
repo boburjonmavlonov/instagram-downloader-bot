@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: instagram-downloader-bot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: PORT
+        value: "10000"
