@@ -72,6 +72,18 @@ class BotStats:
         except Exception as e:
             logger.warning(f"Statistikani saqlashda xatolik: {e}")
 
+    def record_visitor(self, user_id: Optional[int], chat_id: Optional[int]) -> None:
+        with self._lock:
+            changed = False
+            if user_id is not None and int(user_id) not in self.unique_users:
+                self.unique_users.add(int(user_id))
+                changed = True
+            if chat_id is not None and int(chat_id) not in self.unique_chats:
+                self.unique_chats.add(int(chat_id))
+                changed = True
+            if changed:
+                self._save()
+
     def record_media(
         self,
         platform_key: str,

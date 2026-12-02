@@ -121,6 +121,10 @@ def build_youtube_format_keyboard() -> InlineKeyboardMarkup:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message):
+    stats_tracker.record_visitor(
+        user_id=message.from_user.id if message.from_user else None,
+        chat_id=message.chat.id,
+    )
     if message.chat.type == ChatType.PRIVATE:
         text = (
             "👋 <b>Assalomu alaykum!</b>\n\n"
