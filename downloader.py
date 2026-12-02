@@ -1,21 +1,34 @@
-import os
-import re
-import time
-import uuid
-import shutil
+import json
 import logging
+import re
+import shutil
+import time
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
 import parth_dl
 import yt_dlp
-from config import DOWNLOAD_DIR, COOKIES_FILE, MAX_FILE_SIZE_BYTES
+
+from config import COOKIES_FILE, DOWNLOAD_DIR, MAX_FILE_SIZE_BYTES
 
 logger = logging.getLogger(__name__)
 
 INSTAGRAM_REGEX = re.compile(
     r'(https?://(?:www\.)?(?:instagram\.com|instagr\.am)/(?:p|reel|reels|tv|share/(?:reel|p))/[A-Za-z0-9_-]+)',
-    re.IGNORECASE
+    re.IGNORECASE,
+)
+
+TIKTOK_REGEX = re.compile(
+    r'(https?://(?:(?:www|vm|vt|m)\.)?tiktok\.com/(?:@[^/\s?]+/(?:video|photo)/\d+|t/[A-Za-z0-9_-]+|[A-Za-z0-9_-]+))',
+    re.IGNORECASE,
+)
+
+YOUTUBE_SHORTS_REGEX = re.compile(
+    r'(https?://(?:(?:www|m)\.)?youtube\.com/shorts/[A-Za-z0-9_-]+)',
+    re.IGNORECASE,
 )
 
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}
@@ -27,15 +40,33 @@ DEFAULT_HEADERS = {
 }
 
 
-def extract_instagram_url(text: str) -> Optional[str]:
-    """Xabar matnidan Instagram havolasini topadi."""
+def extract_media_url(text: str) -> Optional[Tuple[str, str]]:
+    """
+    Xabar matnidan Instagram, TikTok yoki YouTube Shorts havolasini aniqlaydi.
+    Qaytaradi: (platform, clean_url) yoki None.
+    """
     if not text:
         return None
-    match = INSTAGRAM_REGEX.search(text)
-    if not match:
-        return None
-    url = match.group(1)
-    return url.split('?')[0].rstrip('/')
+
+    for platform, pattern in (
+        ("instagram", INSTAGRAM_REGEX),
+        ("tiktok", TIKTOK_REGEX),
+        ("youtube_shorts", YOUTUBE_SHORTS_REGEX),
+    ):
+        match = pattern.search(text)
+        if match:
+            url = match.group(1).split('?')[0].rstrip('/')
+            return platform, url
+
+    return None
+
+
+def extract_instagram_url(text: str) -> Optional[str]:
+    """Moslik (backward-compatibility) uchun Instagram havolasini ajratadi."""
+    res = extract_media_url(text)
+    if res and res[0] == "instagram":
+        return res[1]
+    return None
 
 
 def resolve_redirect_if_needed(url: str) -> str:
@@ -44,7 +75,7 @@ def resolve_redirect_if_needed(url: str) -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)'}
+                headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)'},
             )
             with urllib.request.urlopen(req, timeout=8) as response:
                 final_url = response.geturl()
@@ -81,7 +112,7 @@ def is_image_file(path: Path) -> bool:
 
 def get_direct_media_items(url: str) -> List[Dict[str, Any]]:
     """
-    Tezkor usul: bir marta get_info chaqirib, Instagram CDN havolalari
+    Instagram uchun tezkor usul: bir marta get_info chaqirib, CDN havolalari
     va media o'lchamlarini oladi.
     """
     t0 = time.monotonic()
@@ -114,6 +145,14 @@ def get_direct_media_items(url: str) -> List[Dict[str, Any]]:
     return items
 
 
+def _download_url_to_file(url: str, out_path: Path, headers: Optional[Dict[str, str]] = None) -> Path:
+    req = urllib.request.Request(url, headers=headers or DEFAULT_HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        with open(out_path, "wb") as f:
+            shutil.copyfileobj(resp, f, length=65536)
+    return out_path
+
+
 def download_from_direct_items(items: List[Dict[str, Any]]) -> DownloadResult:
     """
     Allaqachon olingan CDN URL'larni get_info ni qayta chaqirmasdan
@@ -129,10 +168,7 @@ def download_from_direct_items(items: List[Dict[str, Any]]) -> DownloadResult:
         for idx, item in enumerate(items[:10], start=1):
             ext = ".mp4" if item["kind"] == "video" else ".jpg"
             out_path = target_dir / f"media_{idx:02d}{ext}"
-            req = urllib.request.Request(item["url"], headers=DEFAULT_HEADERS)
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                with open(out_path, "wb") as f:
-                    shutil.copyfileobj(resp, f, length=65536)
+            _download_url_to_file(item["url"], out_path)
 
             if out_path.exists() and out_path.stat().st_size > 0:
                 if out_path.stat().st_size <= MAX_FILE_SIZE_BYTES:
@@ -151,15 +187,15 @@ def download_from_direct_items(items: List[Dict[str, Any]]) -> DownloadResult:
     return DownloadResult(folder_path=target_dir, files=files)
 
 
-def download_with_yt_dlp(url: str, target_dir: Path) -> List[Path]:
-    """Zaxira usul: yt_dlp orqali yuklash."""
+def download_with_yt_dlp(url: str, target_dir: Path, platform: str = "instagram") -> List[Path]:
+    """yt_dlp orqali Instagram, TikTok yoki YouTube Shorts yuklaydi."""
     out_tmpl = str(target_dir / '%(id)s_%(autonumber)02d.%(ext)s')
-    ydl_opts = {
+    ydl_opts: Dict[str, Any] = {
         'outtmpl': out_tmpl,
         'quiet': True,
         'no_warnings': True,
+        'noprogress': True,
         'noplaylist': False,
-        'format': 'best',
         'socket_timeout': 15,
         'retries': 1,
         'http_headers': {
@@ -168,10 +204,17 @@ def download_with_yt_dlp(url: str, target_dir: Path) -> List[Path]:
                 'AppleWebKit/537.36 (KHTML, like Gecko) '
                 'Chrome/125.0.0.0 Safari/537.36'
             ),
-        }
+        },
     }
 
-    if COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0:
+    if platform == "youtube_shorts":
+        ydl_opts['format'] = 'bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+        ydl_opts['merge_output_format'] = 'mp4'
+        ydl_opts['extractor_args'] = {'youtube': {'player_client': ['android_vr']}}
+    else:
+        ydl_opts['format'] = 'best[ext=mp4]/best'
+
+    if platform == "instagram" and COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0:
         ydl_opts['cookiefile'] = str(COOKIES_FILE)
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -182,6 +225,104 @@ def download_with_yt_dlp(url: str, target_dir: Path) -> List[Path]:
         if f.is_file() and (is_video_file(f) or is_image_file(f)):
             downloaded.append(f)
     return downloaded
+
+
+def _download_tiktok_via_tikwm(url: str, target_dir: Path) -> List[Path]:
+    """Tezkor TikTok yuklash (watermarksiz HD video yoki rasmlar karuseli)."""
+    api_url = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url, "hd": 1})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    if payload.get("code") != 0 or not payload.get("data"):
+        raise RuntimeError(f"tikwm xatosi: {payload.get('msg')}")
+
+    data = payload["data"]
+    files: List[Path] = []
+
+    images = data.get("images") or []
+    if images:
+        for idx, img_url in enumerate(images[:10], start=1):
+            out_path = target_dir / f"tiktok_{idx:02d}.jpg"
+            _download_url_to_file(img_url, out_path, headers={"User-Agent": "Mozilla/5.0"})
+            if out_path.exists() and out_path.stat().st_size > 0:
+                files.append(out_path)
+        return files
+
+    # Video URL tanlash (50 MB limitiga qarab hdplay yoki play)
+    hd_url = data.get("hdplay")
+    hd_size = data.get("hd_size") or 0
+    play_url = data.get("play")
+
+    video_url = hd_url if (hd_url and (not hd_size or hd_size <= MAX_FILE_SIZE_BYTES)) else play_url
+    if not video_url:
+        video_url = hd_url or play_url
+    if not video_url:
+        raise RuntimeError("TikTok video havolasi topilmadi")
+
+    out_path = target_dir / "tiktok_video.mp4"
+    _download_url_to_file(video_url, out_path, headers={"User-Agent": "Mozilla/5.0"})
+    if out_path.exists() and out_path.stat().st_size > 0:
+        files.append(out_path)
+    return files
+
+
+def download_tiktok_media(url: str) -> DownloadResult:
+    """TikTok video yoki rasm karuselini watermarksiz yuklaydi (tikwm + yt-dlp zaxira)."""
+    t0 = time.monotonic()
+    session_id = f"tt_{uuid.uuid4().hex[:10]}"
+    target_dir = DOWNLOAD_DIR / session_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    files: List[Path] = []
+    try:
+        files = _download_tiktok_via_tikwm(url, target_dir)
+    except Exception as e:
+        logger.warning(f"tikwm xatosi, yt-dlp ga o'tilmoqda: {e}")
+
+    if not files:
+        try:
+            files = download_with_yt_dlp(url, target_dir, platform="tiktok")
+        except Exception as e:
+            logger.error(f"TikTok yt-dlp xatosi: {e}")
+
+    if not files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise RuntimeError("TikTok mediasini yuklab bo'lmadi.")
+
+    valid_files = [f for f in files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
+    if not valid_files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise ValueError("Yuklangan TikTok media hajmi 50 MB dan oshib ketdi.")
+
+    logger.info(f"TikTok ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
+    return DownloadResult(folder_path=target_dir, files=valid_files)
+
+
+def download_youtube_shorts_media(url: str) -> DownloadResult:
+    """YouTube Shorts videosini yuklaydi."""
+    t0 = time.monotonic()
+    session_id = f"yt_{uuid.uuid4().hex[:10]}"
+    target_dir = DOWNLOAD_DIR / session_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    files: List[Path] = []
+    try:
+        files = download_with_yt_dlp(url, target_dir, platform="youtube_shorts")
+    except Exception as e:
+        logger.error(f"YouTube Shorts yt-dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
+
+    if not files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise RuntimeError("YouTube Shorts videosini yuklab bo'lmadi.")
+
+    valid_files = [f for f in files if f.stat().st_size <= MAX_FILE_SIZE_BYTES]
+    if not valid_files:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise ValueError("Yuklangan YouTube Shorts hajmi 50 MB dan oshib ketdi.")
+
+    logger.info(f"YouTube Shorts ({len(valid_files)} ta) {time.monotonic() - t0:.2f}s da yuklandi")
+    return DownloadResult(folder_path=target_dir, files=valid_files)
 
 
 def download_instagram_media_fallback(url: str) -> DownloadResult:
@@ -195,7 +336,7 @@ def download_instagram_media_fallback(url: str) -> DownloadResult:
     files: List[Path] = []
     try:
         logger.info(f"yt_dlp zaxira usuli bilan yuklanmoqda: {resolved_url}")
-        files = download_with_yt_dlp(resolved_url, target_dir)
+        files = download_with_yt_dlp(resolved_url, target_dir, platform="instagram")
     except Exception as e:
         logger.error(f"yt_dlp xatosi ({time.monotonic() - t0:.2f}s): {e}")
 

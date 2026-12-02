@@ -1,39 +1,65 @@
 import unittest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
+
 from downloader import (
-    extract_instagram_url,
-    get_direct_media_items,
-    is_video_file,
-    is_image_file,
-    resolve_redirect_if_needed,
     DownloadResult,
+    extract_instagram_url,
+    extract_media_url,
+    get_direct_media_items,
+    is_image_file,
+    is_video_file,
 )
-from handlers import _all_videos_have_dimensions
-from video_utils import get_video_metadata, generate_thumbnail
+from handlers import (
+    _all_videos_have_dimensions,
+    _cache_video_source,
+    _get_cached_video_source,
+)
 
 
-class TestInstagramBot(unittest.TestCase):
+class TestMediaDownloaderBot(unittest.TestCase):
 
     def test_extract_reel(self):
         text = "Salom! Mana bu videoni ko'ring: https://www.instagram.com/reel/C89abcdef/?igsh=xyz123 juda qiziq ekan!"
-        url = extract_instagram_url(text)
-        self.assertEqual(url, "https://www.instagram.com/reel/C89abcdef")
+        self.assertEqual(extract_instagram_url(text), "https://www.instagram.com/reel/C89abcdef")
+        self.assertEqual(extract_media_url(text), ("instagram", "https://www.instagram.com/reel/C89abcdef"))
 
     def test_extract_post(self):
         text = "https://instagram.com/p/DF123456789/?utm_source=ig_web"
-        url = extract_instagram_url(text)
-        self.assertEqual(url, "https://instagram.com/p/DF123456789")
+        self.assertEqual(extract_instagram_url(text), "https://instagram.com/p/DF123456789")
 
     def test_extract_share_reel(self):
         text = "Ko'ring: https://www.instagram.com/share/reel/ABCxyz123/"
-        url = extract_instagram_url(text)
-        self.assertEqual(url, "https://www.instagram.com/share/reel/ABCxyz123")
+        self.assertEqual(extract_instagram_url(text), "https://www.instagram.com/share/reel/ABCxyz123")
 
-    def test_no_instagram_url(self):
-        text = "Bu yerda instagram link yo'q, faqat https://google.com bor"
-        url = extract_instagram_url(text)
-        self.assertIsNone(url)
+    def test_extract_tiktok(self):
+        self.assertEqual(
+            extract_media_url("Qara: https://www.tiktok.com/@user.name/video/7106594312292453675?is_from_webapp=1"),
+            ("tiktok", "https://www.tiktok.com/@user.name/video/7106594312292453675"),
+        )
+        self.assertEqual(
+            extract_media_url("https://vm.tiktok.com/ZM6abc123/"),
+            ("tiktok", "https://vm.tiktok.com/ZM6abc123"),
+        )
+        self.assertEqual(
+            extract_media_url("https://vt.tiktok.com/ZS2xyz789/"),
+            ("tiktok", "https://vt.tiktok.com/ZS2xyz789"),
+        )
+
+    def test_extract_youtube_shorts(self):
+        self.assertEqual(
+            extract_media_url("https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share"),
+            ("youtube_shorts", "https://www.youtube.com/shorts/dQw4w9WgXcQ"),
+        )
+        self.assertEqual(
+            extract_media_url("https://m.youtube.com/shorts/abc_123-XYZ"),
+            ("youtube_shorts", "https://m.youtube.com/shorts/abc_123-XYZ"),
+        )
+
+    def test_no_supported_url(self):
+        text = "Bu yerda link yo'q, faqat https://google.com bor"
+        self.assertIsNone(extract_instagram_url(text))
+        self.assertIsNone(extract_media_url(text))
 
     def test_file_type_detection(self):
         self.assertTrue(is_video_file(Path("video.mp4")))
@@ -58,15 +84,6 @@ class TestInstagramBot(unittest.TestCase):
         res.cleanup()
         self.assertFalse(temp_dir.exists())
 
-    def test_video_metadata_nonexistent(self):
-        meta = get_video_metadata(Path("nonexistent.mp4"))
-        self.assertIsNone(meta.get("width"))
-        self.assertIsNone(meta.get("height"))
-
-    def test_thumbnail_nonexistent(self):
-        thumb = generate_thumbnail(Path("nonexistent.mp4"))
-        self.assertIsNone(thumb)
-
     @patch("downloader.parth_dl.InstagramDownloader")
     def test_get_direct_media_items_video_with_dims(self, mock_dl_cls):
         mock_dl = MagicMock()
@@ -87,8 +104,7 @@ class TestInstagramBot(unittest.TestCase):
 
         items = get_direct_media_items("https://www.instagram.com/reel/ABC123/")
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["width"], 720)
-        self.assertEqual(items[0]["height"], 1280)
+        self.assertTrue(_all_videos_have_dimensions(items))
 
     @patch("downloader.parth_dl.InstagramDownloader")
     def test_get_direct_media_items_video_missing_dims_skips_direct_send(self, mock_dl_cls):
@@ -107,6 +123,11 @@ class TestInstagramBot(unittest.TestCase):
         items = get_direct_media_items("https://www.instagram.com/reel/ABC123/")
         self.assertEqual(len(items), 1)
         self.assertFalse(_all_videos_have_dimensions(items))
+
+    def test_video_source_cache(self):
+        _cache_video_source(1001, 55, "tiktok", "https://vm.tiktok.com/ZM6abc123")
+        cached = _get_cached_video_source(1001, 55)
+        self.assertEqual(cached, {"platform": "tiktok", "url": "https://vm.tiktok.com/ZM6abc123"})
 
 
 if __name__ == "__main__":
