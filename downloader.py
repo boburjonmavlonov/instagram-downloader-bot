@@ -49,11 +49,13 @@ DEFAULT_HEADERS = {
 
 # YouTube uchun bir nechta client ketma-ket sinab ko'riladi (cloud/lokal farqini yengish uchun)
 YOUTUBE_CLIENT_CANDIDATES: List[Optional[List[str]]] = [
+    ["mweb"],
+    ["tv"],
+    ["web_safari"],
     ["android"],
     ["android_vr"],
     None,  # yt-dlp default (Render'da deno + yt-dlp-ejs bilan ishlaydi)
     ["ios"],
-    ["tv"],
 ]
 
 

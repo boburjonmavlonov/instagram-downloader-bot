@@ -34,10 +34,11 @@ YOUTUBE_COOKIES_FILE = BASE_DIR / "youtube_cookies.txt"
 _yt_cookies_env = os.getenv("YOUTUBE_COOKIES", "").strip()
 if _yt_cookies_env:
     try:
-        if "# Netscape HTTP Cookie File" not in _yt_cookies_env and "\t" not in _yt_cookies_env:
+        if "# Netscape HTTP Cookie File" not in _yt_cookies_env and "\t" not in _yt_cookies_env and "\\n" not in _yt_cookies_env:
             _decoded = base64.b64decode(_yt_cookies_env).decode("utf-8", errors="ignore")
             if _decoded:
                 _yt_cookies_env = _decoded
+        _yt_cookies_env = _yt_cookies_env.replace("\\n", "\n")
         YOUTUBE_COOKIES_FILE.write_text(_yt_cookies_env, encoding="utf-8")
     except Exception:
         pass
