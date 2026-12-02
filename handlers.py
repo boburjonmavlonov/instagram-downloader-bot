@@ -129,7 +129,7 @@ async def handle_instagram_message(message: Message):
     if not url:
         return
 
-    caption_text = "📥 @Instagram orqali yuklandi"
+    caption_text = "@qadimiy_ozbek_bot yordamida yuklab olindi. Bot guruh xabarlarini o'qimaydi"
 
     # Status xabari va tezkor direct-URL qidiruvini parallel boshlaymiz
     async def _safe_direct_extract():
